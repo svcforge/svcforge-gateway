@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	go run ./examples/bench/svcforgegw [-port 8080] [-target 127.0.0.1:9100] [-plugins core]
+//	go run ./bench/svcforgegw [-port 8080] [-target 127.0.0.1:9100] [-http-target http://127.0.0.1:9101] [-plugins core]
 //
 // -plugins core enables recovery, access_log, rate_limit, api_key and
 // metrics; requests must then send X-API-Key: bench-key.
@@ -27,6 +27,7 @@ var healthServingJSON = []byte(`{"status":"SERVING"}`)
 func main() {
 	port := flag.Int("port", 8080, "gateway port")
 	target := flag.String("target", "127.0.0.1:9100", "grpc backend target")
+	httpTarget := flag.String("http-target", "", "optional HTTP backend URL")
 	plugins := flag.String("plugins", "", `plugin profile: "" or "core"`)
 	flag.Parse()
 
@@ -43,6 +44,14 @@ func main() {
 		Target: *target,
 		RPC:    "/grpc.health.v1.Health/Check",
 	}}
+	if *httpTarget != "" {
+		cfg.Gateway.Routes = append(cfg.Gateway.Routes, config.GatewayRouteConfig{
+			Name:   "http-bench",
+			Method: "GET",
+			Path:   "/api/http/*",
+			Target: *httpTarget,
+		})
+	}
 	if *plugins == "core" {
 		cfg.Gateway.Plugins = corePlugins()
 	}
