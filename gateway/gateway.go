@@ -15,9 +15,9 @@ import (
 	sferrors "github.com/svcforge/service-forge/core/errors"
 	"github.com/svcforge/service-forge/core/module"
 	"github.com/svcforge/service-forge/ports/registry"
+	"github.com/svcforge/service-forge/transport/grpcclient"
 	"github.com/svcforge/svcforge-gateway/gateway/plugin"
 	"github.com/svcforge/svcforge-gateway/gateway/plugins"
-	"github.com/svcforge/service-forge/transport/grpcclient"
 	"google.golang.org/grpc"
 )
 
@@ -37,6 +37,7 @@ type Gateway struct {
 	address             string
 	listener            net.Listener
 	dialer              *grpcclient.Dialer
+	httpProxy           *httpProxy
 	dynamic             *dynamicRoutes
 	globalJWT           bool
 	staticRoutes        []fiber.Route
@@ -103,6 +104,18 @@ func (g *Gateway) mountConfiguredRoutes(ctx context.Context, cfg *config.Config,
 	g.dialer = grpcclient.NewDialer(resolver)
 	proxy := newGRPCProxy(g.dialer)
 	for _, routeCfg := range cfg.Gateway.Routes {
+		if strings.TrimSpace(routeCfg.RPC) == "" {
+			if g.httpProxy == nil {
+				g.httpProxy = newHTTPProxy()
+			}
+			if err := g.mountHTTPRoute(cfg, routeCfg, g.httpProxy); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(routeCfg.Target, "http://") || strings.HasPrefix(routeCfg.Target, "https://") {
+			return fmt.Errorf("gateway route %s cannot set rpc with an HTTP target", routeLabel(routeCfg))
+		}
 		route, err := newProxyRoute(routeCfg)
 		if err != nil {
 			return err
@@ -246,6 +259,10 @@ func (g *Gateway) Stop(ctx context.Context) error {
 	}
 	if g.dynamic != nil {
 		err = errors.Join(err, g.dynamic.stop(ctx))
+	}
+	if g.httpProxy != nil {
+		g.httpProxy.client.CloseIdleConnections()
+		g.httpProxy = nil
 	}
 	return errors.Join(err, g.closeProxyConnections())
 }

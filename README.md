@@ -26,6 +26,49 @@ import "github.com/svcforge/svcforge-gateway/gateway"
 ```
 
 The gateway currently uses Service Forge configuration, lifecycle, error and
-registry packages. A published `service-forge` version compatible with this
-module is needed when building outside the local workspace. The external
-module path is not available via `go get` until this repository is published.
+registry packages. The GitHub repository is private; users with access can
+fetch it by setting `GOPRIVATE=github.com/svcforge/*` and configuring Git
+credentials for GitHub.
+
+## HTTP upstream routes
+
+An HTTP route has an `http://` or `https://` target and no `rpc`. Existing
+routes with `rpc` continue to proxy to gRPC. For example:
+
+```yaml
+gateway:
+  routes:
+    - name: catalog
+      method: GET
+      path: /api/catalog/*
+      target: http://127.0.0.1:3000
+      timeout: 3s
+```
+
+Use `method: "*"` to forward every HTTP method on the route. If omitted,
+an HTTP route defaults to GET.
+
+The gateway forwards the incoming path and query string. A path on the target
+is prepended to the incoming path; for example, target
+`https://example.com/v2` and request `/api/catalog/items?id=1` become
+`https://example.com/v2/api/catalog/items?id=1`. Request bodies, end-to-end
+headers, upstream status codes and response bodies are passed through. Global
+and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
+
+This first HTTP step handles ordinary finite HTTP requests. HTTP routes do not
+yet support WebSocket upgrades, streaming responses, service discovery, retry,
+circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.
+
+## Performance benchmarks
+
+Run the [benchmark suite](bench/run.sh) from the repository root with
+`bash bench/run.sh`. It builds the local gateway and upstream binaries, then
+measures HTTP and gRPC routes with `wrk` at 32 and 128 connections. It includes
+direct HTTP upstream and grpc-gateway reference scenarios, tests 15-byte,
+1 KiB and 10 KiB HTTP responses, and repeats each measurement three times.
+The script keeps raw `wrk` output and a CSV summary in a timestamped `/tmp`
+directory. `BENCH_OUTPUT`, `BENCH_DURATION`, `BENCH_RUNS`, and
+`BENCH_CONNECTIONS` can override defaults. `BENCH_SCENARIOS` accepts a
+comma-separated list of scenario names for focused reruns. See the
+[November 2026 results](bench/results-2026-11-30.md) for the full matrix and
+measurement conditions.
