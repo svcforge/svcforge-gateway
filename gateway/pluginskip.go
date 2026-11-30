@@ -72,7 +72,7 @@ func (g *Gateway) skipsGlobalPlugin(name string, c *fiber.Ctx) bool {
 	method := c.Method()
 	path := c.Path()
 	for _, skip := range g.globalSkips {
-		if skip.method != "" && skip.method != method {
+		if skip.method != "" && skip.method != "*" && skip.method != method {
 			continue
 		}
 		if !skip.all && !skip.names[name] {
