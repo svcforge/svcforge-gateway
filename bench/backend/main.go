@@ -1,7 +1,7 @@
 // Bench backend: a minimal gRPC server exposing grpc.health.v1.Health,
 // shared by every gateway under test so comparisons hit identical upstreams.
 //
-// Usage: go run ./examples/bench/backend [-addr 127.0.0.1:9100]
+// Usage: go run ./bench/backend [-addr 127.0.0.1:9100]
 package main
 
 import (

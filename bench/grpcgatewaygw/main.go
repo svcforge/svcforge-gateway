@@ -4,7 +4,7 @@
 // (AnnotateContext + client call with metadata + ForwardResponseMessage) so
 // the measured cost is representative of real grpc-gateway deployments.
 //
-// Usage: go run ./examples/bench/grpcgatewaygw [-addr 127.0.0.1:8081] [-target 127.0.0.1:9100]
+// Usage: go run ./bench/grpcgatewaygw [-addr 127.0.0.1:8081] [-target 127.0.0.1:9100]
 package main
 
 import (
