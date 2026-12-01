@@ -261,7 +261,7 @@ func (g *Gateway) Stop(ctx context.Context) error {
 		err = errors.Join(err, g.dynamic.stop(ctx))
 	}
 	if g.httpProxy != nil {
-		g.httpProxy.client.CloseIdleConnections()
+		g.httpProxy.close()
 		g.httpProxy = nil
 	}
 	return errors.Join(err, g.closeProxyConnections())

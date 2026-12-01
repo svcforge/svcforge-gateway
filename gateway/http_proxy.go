@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/svcforge/service-forge/core/config"
@@ -13,15 +16,21 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// HTTP routes are configured with an HTTP(S) target and no RPC. They forward
-// the original request and response without the gRPC JSON envelope.
+// HTTP routes are configured with an http:// or https:// target and no RPC.
+// They forward the original request and response without the gRPC JSON
+// envelope. Idempotent bodyless requests are pipelined over a few shared
+// upstream connections; other requests use the regular connection pool.
 type httpRoute struct {
-	cfg    config.GatewayRouteConfig
-	target *url.URL
+	cfg      config.GatewayRouteConfig
+	target   *url.URL
+	pipeline *pipelineClient
+	// uriPrefix is scheme://host/basePath, precomputed for the hot path.
+	uriPrefix string
 }
 
 type httpProxy struct {
-	client *fasthttp.Client
+	client    *fasthttp.Client
+	pipelines []*pipelineClient
 }
 
 func newHTTPProxy() *httpProxy {
@@ -29,6 +38,23 @@ func newHTTPProxy() *httpProxy {
 		NoDefaultUserAgentHeader: true,
 		DisablePathNormalizing:   true,
 	}}
+}
+
+// setTLSConfig sets the client TLS configuration for https:// upstreams on
+// both the pipelined and pooled paths. It applies to connections dialed
+// afterwards; nil uses the system roots.
+func (p *httpProxy) setTLSConfig(cfg *tls.Config) {
+	p.client.TLSConfig = cfg
+	for _, pipeline := range p.pipelines {
+		pipeline.setTLSConfig(cfg)
+	}
+}
+
+func (p *httpProxy) close() {
+	p.client.CloseIdleConnections()
+	for _, pipeline := range p.pipelines {
+		pipeline.Close()
+	}
 }
 
 func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
@@ -39,13 +65,31 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 		return nil, fmt.Errorf("gateway HTTP route %s uses a gRPC-only option", routeLabel(cfg))
 	}
 	target, err := url.Parse(strings.TrimSpace(cfg.Target))
-	if err != nil || target == nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || target.Fragment != "" || target.RawQuery != "" {
+	if err != nil || target == nil || !isHTTPScheme(target.Scheme) || target.Host == "" || target.User != nil || target.Fragment != "" || target.RawQuery != "" {
 		return nil, fmt.Errorf("gateway HTTP route %s requires an http:// or https:// target without credentials, query or fragment", routeLabel(cfg))
 	}
 	if cfg.Method == "" {
 		cfg.Method = fiber.MethodGet
 	}
-	return &httpRoute{cfg: cfg, target: target}, nil
+	addr := target.Host
+	if target.Port() == "" {
+		port := "80"
+		if target.Scheme == "https" {
+			port = "443"
+		}
+		addr = net.JoinHostPort(target.Hostname(), port)
+	}
+	route := &httpRoute{cfg: cfg, target: target, pipeline: newPipelineClient(addr)}
+	if target.Scheme == "https" {
+		route.pipeline.serverName = target.Hostname()
+		route.pipeline.setTLSConfig(nil)
+	}
+	route.uriPrefix = target.Scheme + "://" + target.Host + strings.TrimSuffix(target.EscapedPath(), "/")
+	return route, nil
+}
+
+func isHTTPScheme(scheme string) bool {
+	return scheme == "http" || scheme == "https"
 }
 
 func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRouteConfig, proxy *httpProxy) error {
@@ -53,6 +97,7 @@ func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRout
 	if err != nil {
 		return err
 	}
+	proxy.pipelines = append(proxy.pipelines, route.pipeline)
 	g.registerPluginSkip(route.cfg)
 	handlers, err := g.buildRoutePlugins(cfg, route.cfg)
 	if err != nil {
@@ -80,27 +125,49 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 	defer fasthttp.ReleaseResponse(resp)
 
 	c.Request().CopyTo(req)
-	path := string(c.Context().URI().PathOriginal())
-	if path == "" {
-		path = "/"
+	uri := c.Context().URI()
+	buf := uriBufPool.Get().(*[]byte)
+	upstreamURI := append((*buf)[:0], route.uriPrefix...)
+	if path := uri.PathOriginal(); len(path) > 0 {
+		upstreamURI = append(upstreamURI, path...)
+	} else {
+		upstreamURI = append(upstreamURI, '/')
 	}
-	basePath := strings.TrimSuffix(route.target.EscapedPath(), "/")
-	upstreamURI := route.target.Scheme + "://" + route.target.Host + basePath + path
-	if query := c.Context().URI().QueryString(); len(query) > 0 {
-		upstreamURI += "?" + string(query)
+	if query := uri.QueryString(); len(query) > 0 {
+		upstreamURI = append(append(upstreamURI, '?'), query...)
 	}
-	req.SetRequestURI(upstreamURI)
+	req.SetRequestURIBytes(upstreamURI)
+	// Forward the path byte-for-byte (e.g. keep %2F encoded).
+	req.URI().DisablePathNormalizing = true
+	*buf = upstreamURI
+	uriBufPool.Put(buf)
 	req.SetHost(route.target.Host)
 	req.Header.Set("X-Forwarded-For", c.IP())
-	req.Header.Set("X-Forwarded-Host", string(c.Context().Host()))
-	req.Header.Set("X-Forwarded-Proto", string(c.Context().URI().Scheme()))
+	req.Header.SetBytesV("X-Forwarded-Host", c.Context().Host())
+	req.Header.SetBytesV("X-Forwarded-Proto", uri.Scheme())
 	stripRequestHopHeaders(&req.Header)
 
-	var err error
-	if route.cfg.Timeout > 0 {
-		err = p.client.DoTimeout(req, resp, route.cfg.Timeout)
-	} else {
-		err = p.client.Do(req, resp)
+	// Pipelining is limited to idempotent bodyless requests; everything else,
+	// and overflow when every pipelined connection is full, uses the pool.
+	// The pipeline writes straight into the client response, avoiding a
+	// second header copy; it only touches it on success.
+	requestID := strings.Clone(c.GetRespHeader(fiber.HeaderXRequestID))
+	err := errPipelineSaturated
+	if pipelineable(req) {
+		if err = route.pipeline.Do(req, c.Response(), route.cfg.Timeout); err == nil {
+			stripResponseHopHeaders(&c.Response().Header)
+			if requestID != "" {
+				c.Set(fiber.HeaderXRequestID, requestID)
+			}
+			return handledResponse{}, nil
+		}
+	}
+	if errors.Is(err, errPipelineSaturated) {
+		if route.cfg.Timeout > 0 {
+			err = p.client.DoTimeout(req, resp, route.cfg.Timeout)
+		} else {
+			err = p.client.Do(req, resp)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, fasthttp.ErrTimeout) {
@@ -109,15 +176,20 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		return nil, sferrors.New(sferrors.CodeUnavailable, "http upstream unavailable").WithCause(err)
 	}
 	stripResponseHopHeaders(&resp.Header)
-	requestID := strings.Clone(c.GetRespHeader(fiber.HeaderXRequestID))
 	resp.Header.CopyTo(&c.Response().Header)
-	c.Response().SetStatusCode(resp.StatusCode())
-	c.Response().SetBodyRaw(resp.SwapBody(nil))
+	// Exchange body buffers instead of dropping one, so neither pooled
+	// response has to allocate a fresh buffer next time.
+	resp.SwapBody(c.Response().SwapBody(resp.SwapBody(nil))[:0])
 	if requestID != "" {
 		c.Set(fiber.HeaderXRequestID, requestID)
 	}
 	return handledResponse{}, nil
 }
+
+var uriBufPool = sync.Pool{New: func() any {
+	buf := make([]byte, 0, 256)
+	return &buf
+}}
 
 func stripRequestHopHeaders(header *fasthttp.RequestHeader) {
 	stripConnectionHeaders(string(header.Peek(fiber.HeaderConnection)), header.Del)
