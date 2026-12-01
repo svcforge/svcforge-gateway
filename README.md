@@ -103,6 +103,36 @@ comma-separated list of scenario names for focused reruns. See the
 [December 2026 results](bench/results-2026-12-01.md) for the full matrix and
 measurement conditions.
 
+### Latest results
+
+Measured on 2026-12-01 at revision `33c91eb`, on Apple M5 Pro, macOS arm64,
+Go 1.27.4 and wrk 4.2.0, with client, gateway and backends on one host over
+loopback. The gateway used `GOMAXPROCS=4` and the backends used 8. Each value
+is the median of three 5-second runs with 8 wrk threads. "Five plugins"
+enables recovery, access logging (to `/dev/null`), rate limiting, API key
+authentication and Prometheus metrics.
+
+| Scenario | RPS, 32 conn | RPS, 128 conn | P99, 128 conn |
+| --- | ---: | ---: | ---: |
+| gRPC via svcforge | 100,960 | 123,256 | 1.840 ms |
+| gRPC via svcforge, five plugins | 97,252 | 120,433 | 2.050 ms |
+| gRPC via grpc-gateway v2 (reference) | 89,754 | 104,367 | 2.230 ms |
+| HTTP GET 15 B via svcforge | 117,084 | 120,840 | 1.460 ms |
+| HTTP GET 15 B via svcforge, five plugins | 109,704 | 118,323 | 1.440 ms |
+| HTTP GET 1 KiB via svcforge | 114,883 | 119,593 | 1.470 ms |
+| HTTP GET 10 KiB via svcforge | 79,339 | 85,482 | 2.340 ms |
+| HTTP POST 64 B JSON via svcforge | 116,009 | 116,875 | 1.430 ms |
+| HTTP POST 64 B JSON via svcforge, five plugins | 109,050 | 109,630 | 1.640 ms |
+| HTTP GET 15 B direct, no gateway (reference) | 154,366 | 157,050 | 0.980 ms |
+
+All 90 measured runs had zero non-success responses; one run had a single
+wrk socket timeout, described in the results file. The direct row shows the
+cost of the extra proxy hop on this host. gRPC and HTTP rows use different
+backend protocols and response formats, so they are not an interchangeable
+ranking. These loopback numbers do not cover slow upstreams, large request
+bodies, TLS, Linux or traffic between machines; measure with your own
+backends before relying on them.
+
 For CPU profiling, the benchmark gateway accepts `-pprof-addr
 127.0.0.1:6060`. While it is under load, capture a profile with
 `curl -o cpu.pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'`
