@@ -71,10 +71,10 @@ servers such as Go `net/http`, fasthttp and nginx do. And because responses
 on a connection return in order, a slow response delays the responses
 queued behind it, so give HTTP routes a `timeout` and avoid routing slow or
 long-polling endpoints through the gateway. The
-[loopback comparison](bench/pipeline-results-2026-12-01.md) shows the
-throughput gain for small and medium fixed responses and for POST requests. HTTP/2 upstreams
-(h2c and ALPN `h2`) were measured and removed because they were slower on
-this path; see the [h2c comparison](bench/http2-results-2026-11-30.md).
+[December 2026 results](bench/results-2026-12-01.md) show the throughput for
+GET and POST requests. HTTP/2 upstreams (h2c and ALPN `h2`) were measured
+during development and removed because they were slower than pipelined
+HTTP/1.1 on this path.
 
 The gateway forwards the incoming path and query string. A path on the target
 is prepended to the incoming path; for example, target
@@ -93,15 +93,15 @@ Run the [benchmark suite](bench/run.sh) from the repository root with
 `bash bench/run.sh`. It builds the local gateway and upstream binaries, then
 measures HTTP and gRPC routes with `wrk` at 32 and 128 connections. It includes
 direct HTTP upstream and grpc-gateway reference scenarios, tests 15-byte,
-1 KiB and 10 KiB HTTP responses, and repeats each measurement three times.
+1 KiB and 10 KiB HTTP GET responses and a POST with a 64-byte JSON body
+(`bench/post.lua`), and repeats each measurement three times. Before
+measuring, it checks that the POST script really sends POST.
 The script keeps raw `wrk` output and a CSV summary in a timestamped `/tmp`
 directory. `BENCH_OUTPUT`, `BENCH_DURATION`, `BENCH_RUNS`, and
 `BENCH_CONNECTIONS` can override defaults. `BENCH_SCENARIOS` accepts a
 comma-separated list of scenario names for focused reruns. See the
-[November 2026 results](bench/results-2026-11-30.md) for the full matrix and
+[December 2026 results](bench/results-2026-12-01.md) for the full matrix and
 measurement conditions.
-The [HTTP CPU profile](bench/http-profile-2026-11-30.md) records the current
-small-response bottleneck and focused optimization experiments.
 
 For CPU profiling, the benchmark gateway accepts `-pprof-addr
 127.0.0.1:6060`. While it is under load, capture a profile with

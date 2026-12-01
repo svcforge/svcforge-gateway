@@ -94,6 +94,12 @@ for payload in health bytes/1024 bytes/10240; do
     "http_core_$label|http://127.0.0.1:$core_port/api/http/$payload"
   )
 done
+# POST scenarios send a 64-byte JSON body (bench/post.lua) to the 15-byte route.
+scenarios+=(
+  "http_direct_post|http://127.0.0.1:$http_backend_port/api/http/health|post"
+  "http_off_post|http://127.0.0.1:$gateway_port/api/http/health|post"
+  "http_core_post|http://127.0.0.1:$core_port/api/http/health|post"
+)
 
 if [[ -n ${BENCH_SCENARIOS:-} ]]; then
   IFS=, read -ra selected_scenarios <<< "$BENCH_SCENARIOS"
@@ -111,18 +117,36 @@ if [[ -n ${BENCH_SCENARIOS:-} ]]; then
   scenarios=("${filtered[@]}")
 fi
 
+# measure NAME|URL[|post] CONNECTIONS DURATION [--latency]: run wrk for one
+# scenario, adding the POST script when the scenario asks for it.
+measure() {
+  local name url kind
+  IFS='|' read -r name url kind <<< "$1"
+  local args=(-t"$threads" -c"$2" -d"$3" -H 'X-API-Key: bench-key')
+  if [[ $kind == post ]]; then args+=(-s "$root/bench/post.lua"); fi
+  if [[ -n ${4:-} ]]; then args+=("$4"); fi
+  wrk "${args[@]}" "$url"
+}
+
+# The POST script must really send POST: the gRPC health route only accepts
+# GET, so every request must come back as 405.
+method_check=$(measure "method_check|http://127.0.0.1:$gateway_port/api/health|post" "$threads" 1s)
+requests=$(sed -nE 's/^ *([0-9]+) requests in .*/\1/p' <<< "$method_check")
+rejected=$(sed -nE 's/^ *Non-2xx or 3xx responses: ([0-9]+).*/\1/p' <<< "$method_check")
+if [[ -z $requests || $requests != "${rejected:-}" ]]; then
+  echo "bench/post.lua did not send POST: $requests requests, ${rejected:-0} rejected" >&2
+  exit 1
+fi
+
 IFS=, read -ra connection_values <<< "$connections"
 for conn in "${connection_values[@]}"; do
   for scenario in "${scenarios[@]}"; do
-    name=${scenario%%|*}
-    url=${scenario#*|}
-    wrk -t"$threads" -c"$conn" -d"$warmup" -H 'X-API-Key: bench-key' "$url" > "$output/$name-c$conn-warm.txt"
+    measure "$scenario" "$conn" "$warmup" > "$output/${scenario%%|*}-c$conn-warm.txt"
   done
   for ((run=1; run<=runs; run++)); do
     for scenario in "${scenarios[@]}"; do
       name=${scenario%%|*}
-      url=${scenario#*|}
-      wrk -t"$threads" -c"$conn" -d"$duration" --latency -H 'X-API-Key: bench-key' "$url" > "$output/$name-c$conn-r$run.txt"
+      measure "$scenario" "$conn" "$duration" --latency > "$output/$name-c$conn-r$run.txt"
       echo "$name connections=$conn run=$run complete"
     done
   done
