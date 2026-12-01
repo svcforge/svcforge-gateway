@@ -48,6 +48,34 @@ gateway:
 Use `method: "*"` to forward every HTTP method on the route. If omitted,
 an HTTP route defaults to GET.
 
+The gateway talks HTTP/1.1 to every upstream, over TLS for `https://`
+targets, and pipelines requests: each route shares two upstream
+connections, and concurrent requests are written and read in batches, which
+cuts per-request socket system calls. Requests that wait for a
+`100 Continue` response, and overflow beyond 64 in-flight requests per
+connection, use a regular keep-alive connection pool. A request timeout
+closes its connection. The client-to-gateway protocol is unaffected.
+
+When a pipelined connection fails, every request on it that is still
+waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS
+requests, and requests that were never written, are resent once on a new
+connection. Other requests (POST, PUT, PATCH, DELETE, or any request with a
+body) are not resent, because the upstream may already have processed
+them: the client receives 503, or 504 after a timeout, and should retry
+only if the operation is idempotent, for example by sending an idempotency
+key.
+
+Pipelining has two requirements. The upstream, and anything between it and
+the gateway, must handle HTTP/1.1 pipelined requests correctly; common
+servers such as Go `net/http`, fasthttp and nginx do. And because responses
+on a connection return in order, a slow response delays the responses
+queued behind it, so give HTTP routes a `timeout` and avoid routing slow or
+long-polling endpoints through the gateway. The
+[loopback comparison](bench/pipeline-results-2026-12-01.md) shows the
+throughput gain for small and medium fixed responses and for POST requests. HTTP/2 upstreams
+(h2c and ALPN `h2`) were measured and removed because they were slower on
+this path; see the [h2c comparison](bench/http2-results-2026-11-30.md).
+
 The gateway forwards the incoming path and query string. A path on the target
 is prepended to the incoming path; for example, target
 `https://example.com/v2` and request `/api/catalog/items?id=1` become
@@ -72,3 +100,11 @@ directory. `BENCH_OUTPUT`, `BENCH_DURATION`, `BENCH_RUNS`, and
 comma-separated list of scenario names for focused reruns. See the
 [November 2026 results](bench/results-2026-11-30.md) for the full matrix and
 measurement conditions.
+The [HTTP CPU profile](bench/http-profile-2026-11-30.md) records the current
+small-response bottleneck and focused optimization experiments.
+
+For CPU profiling, the benchmark gateway accepts `-pprof-addr
+127.0.0.1:6060`. While it is under load, capture a profile with
+`curl -o cpu.pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'`
+and inspect it with `go tool pprof -top cpu.pprof`. Bind this diagnostic
+endpoint only to loopback.

@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,72 @@ import (
 	"github.com/svcforge/service-forge/core/app"
 	"github.com/svcforge/service-forge/core/config"
 )
+
+func TestHTTPSRoutePipelinesOverHTTP1TLS(t *testing.T) {
+	// Pipelining needs HTTP/1.1, so the client pins ALPN even when the
+	// upstream also offers HTTP/2.
+	for _, offerHTTP2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offerHTTP2=%v", offerHTTP2), func(t *testing.T) {
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if r.ProtoMajor != 1 || r.TLS == nil || !strings.HasPrefix(r.URL.EscapedPath(), "/prefix/secure/") {
+					t.Errorf("upstream request proto=%s tls=%v path=%q", r.Proto, r.TLS != nil, r.URL.EscapedPath())
+				}
+				_, _ = fmt.Fprintf(w, "%s %s %s", r.Method, r.URL.EscapedPath(), body)
+			}))
+			upstream.EnableHTTP2 = offerHTTP2
+			upstream.StartTLS()
+			defer upstream.Close()
+			gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Method: "*", Path: "/secure/*", Target: upstream.URL + "/prefix"})
+			roots := x509.NewCertPool()
+			roots.AddCert(upstream.Certificate())
+			gw.httpProxy.setTLSConfig(&tls.Config{RootCAs: roots})
+
+			for _, tc := range []struct{ method, path, body, want string }{
+				{http.MethodGet, "/secure/42%2Fpart", "", "GET /prefix/secure/42%2Fpart "},
+				{http.MethodGet, "/secure/again", "", "GET /prefix/secure/again "},
+				{http.MethodPost, "/secure/items", "payload", "POST /prefix/secure/items payload"},
+			} {
+				resp, err := gw.app.Test(httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || string(got) != tc.want {
+					t.Fatalf("%s %s = %d %q, want %q", tc.method, tc.path, resp.StatusCode, got, tc.want)
+				}
+			}
+			if n := len(*gw.httpProxy.pipelines[0].conns.Load()); n == 0 {
+				t.Fatal("GET requests did not use a pipelined TLS connection")
+			}
+		})
+	}
+}
+
+func TestHTTPRoutePipelinesByDefault(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 || r.URL.EscapedPath() != "/prefix/items/42%2Fpart" || r.URL.RawQuery != "tag=a%2Bb" {
+			t.Errorf("upstream request protocol=%s path=%q query=%q", r.Proto, r.URL.EscapedPath(), r.URL.RawQuery)
+		}
+		w.Header().Set("X-Pipeline", "yes")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/items/*", Target: upstream.URL + "/prefix"})
+	resp, err := gw.app.Test(httptest.NewRequest(http.MethodGet, "/items/42%2Fpart?tag=a%2Bb", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" || resp.Header.Get("X-Pipeline") != "yes" {
+		t.Fatalf("pipeline response status=%d body=%q headers=%v", resp.StatusCode, body, resp.Header)
+	}
+	if n := len(*gw.httpProxy.pipelines[0].conns.Load()); n == 0 {
+		t.Fatal("GET did not use a pipelined connection")
+	}
+}
 
 func newTestHTTPGateway(t *testing.T, route config.GatewayRouteConfig) *Gateway {
 	t.Helper()
@@ -78,6 +147,8 @@ func TestHTTPRouteRejectsInvalidTargetAndGRPCOptions(t *testing.T) {
 	for _, route := range []config.GatewayRouteConfig{
 		{Path: "/api", Target: "127.0.0.1:9000"},
 		{Path: "/api", Target: "http://localhost:9000?token=secret"},
+		{Path: "/api", Target: "h2c://localhost:9000"},
+		{Path: "/api", Target: "http+pipeline://localhost:9000"},
 		{Path: "/api", Target: "http://localhost:9000", Stream: "sse"},
 		{Path: "/api", Target: "http://localhost:9000", RPC: "/svc.Service/Call"},
 	} {
