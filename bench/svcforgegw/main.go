@@ -13,6 +13,8 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/svcforge/service-forge/core/app"
@@ -29,7 +31,11 @@ func main() {
 	target := flag.String("target", "127.0.0.1:9100", "grpc backend target")
 	httpTarget := flag.String("http-target", "", "optional HTTP backend URL")
 	plugins := flag.String("plugins", "", `plugin profile: "" or "core"`)
+	profileAddr := flag.String("pprof-addr", "", "optional loopback pprof listen address")
 	flag.Parse()
+	if *profileAddr != "" {
+		go func() { log.Print(http.ListenAndServe(*profileAddr, nil)) }()
+	}
 
 	registerHealthInvoker()
 
@@ -47,7 +53,7 @@ func main() {
 	if *httpTarget != "" {
 		cfg.Gateway.Routes = append(cfg.Gateway.Routes, config.GatewayRouteConfig{
 			Name:   "http-bench",
-			Method: "GET",
+			Method: "*",
 			Path:   "/api/http/*",
 			Target: *httpTarget,
 		})
