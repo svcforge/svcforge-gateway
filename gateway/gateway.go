@@ -57,6 +57,11 @@ func (g *Gateway) Init(ctx context.Context, runtime module.Runtime) error {
 	g.app = fiber.New(fiber.Config{
 		AppName:               cfg.App.Name + "-gateway",
 		DisableStartupMessage: cfg.Gateway.DisableStartupMessage,
+		// Keep multipart bodies as sent: pre-parsing moves them into a
+		// form and leaves the raw body empty, so HTTP routes forwarded
+		// multipart uploads without their body. c.MultipartForm still
+		// parses on demand.
+		DisablePreParseMultipartForm: true,
 	})
 	g.app.Use(requestid.New())
 	// Routes registered before the global plugin chain (health, plugin
