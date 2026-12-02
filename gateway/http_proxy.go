@@ -41,6 +41,26 @@ type httpProxy struct {
 // 503s at 1024 client connections.
 const pooledConnWaitTimeout = 30 * time.Second
 
+// errTruncatedBody reports an upstream response whose body ended before its
+// Content-Length.
+var errTruncatedBody = errors.New("http upstream body shorter than Content-Length")
+
+// checkBodyComplete rejects a response whose body is shorter than its
+// Content-Length. fasthttp's response reader treats a connection reset while
+// reading the body as the end of the body and returns no error, which would
+// forward a cut-off body as a successful response. skipBody is true for
+// responses to HEAD requests, which carry a Content-Length but no body.
+func checkBodyComplete(resp *fasthttp.Response, skipBody bool) error {
+	status := resp.StatusCode()
+	if skipBody || status < 200 || status == fasthttp.StatusNoContent || status == fasthttp.StatusNotModified {
+		return nil
+	}
+	if want := resp.Header.ContentLength(); want >= 0 && len(resp.Body()) < want {
+		return errTruncatedBody
+	}
+	return nil
+}
+
 func newHTTPProxy() *httpProxy {
 	return &httpProxy{client: &fasthttp.Client{
 		NoDefaultUserAgentHeader: true,
@@ -176,6 +196,9 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 			err = p.client.DoTimeout(req, resp, route.cfg.Timeout)
 		} else {
 			err = p.client.Do(req, resp)
+		}
+		if err == nil {
+			err = checkBodyComplete(resp, req.Header.IsHead() || resp.SkipBody)
 		}
 	}
 	if err != nil {

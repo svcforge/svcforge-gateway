@@ -364,6 +364,9 @@ func (pc *pipeConn) readLoop() {
 			break
 		}
 		readErr := call.resp.Read(br)
+		if readErr == nil {
+			readErr = checkBodyComplete(&call.resp, call.resp.SkipBody)
+		}
 		pc.inflight.Add(-1)
 		if readErr != nil {
 			err = readErr

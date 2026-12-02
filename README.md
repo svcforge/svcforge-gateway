@@ -56,8 +56,10 @@ cuts per-request socket system calls. Requests that wait for a
 connection, use a regular keep-alive connection pool. The pool opens at
 most 512 connections per upstream host; further requests wait for a free
 connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
-A request timeout closes its connection. The client-to-gateway protocol is
-unaffected.
+A request timeout closes its connection. A response whose body ends before
+its `Content-Length` (for example because the upstream reset the
+connection) is treated as a failed request, never forwarded as a success.
+The client-to-gateway protocol is unaffected.
 
 When a pipelined connection fails, every request on it that is still
 waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS

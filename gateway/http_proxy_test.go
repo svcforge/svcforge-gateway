@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/svcforge/service-forge/core/app"
 	"github.com/svcforge/service-forge/core/config"
+	"github.com/valyala/fasthttp"
 )
 
 func TestHTTPSRoutePipelinesOverHTTP1TLS(t *testing.T) {
@@ -375,5 +377,100 @@ func TestHTTPRouteTimeoutBoundsWaitForPooledConnection(t *testing.T) {
 	}
 	if got := arrived.Load(); got != 3 {
 		t.Fatalf("upstream saw %d requests, want 3", got)
+	}
+}
+
+// startTruncatingUpstream answers every request with headers promising 1000
+// body bytes, sends 7, then resets the connection (SO_LINGER 0). A reset,
+// unlike a clean close, makes fasthttp's response reader report success for
+// the partial body.
+func startTruncatingUpstream(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial"))
+				time.Sleep(10 * time.Millisecond) // let the partial body arrive first
+				_ = conn.(*net.TCPConn).SetLinger(0)
+				_ = conn.Close()
+			}(conn)
+		}
+	}()
+	return "http://" + listener.Addr().String()
+}
+
+func TestHTTPRouteRejectsTruncatedUpstreamBody(t *testing.T) {
+	target := startTruncatingUpstream(t)
+	for _, tc := range []struct {
+		name    string
+		expect  string
+		timeout time.Duration
+	}{
+		{name: "pipelined"},
+		{name: "pipelined with timeout", timeout: time.Second},
+		// Expect: 100-continue skips the pipeline and uses the pooled client.
+		{name: "pooled", expect: "100-continue"},
+		{name: "pooled with timeout", expect: "100-continue", timeout: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Method: "*", Path: "/items", Target: target, Timeout: tc.timeout})
+			handler := gw.app.Handler()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(http.MethodPost)
+			ctx.Request.SetRequestURI("/items")
+			ctx.Request.SetBodyString("x")
+			if tc.expect != "" {
+				ctx.Request.Header.Set("Expect", tc.expect)
+			}
+			handler(&ctx)
+			if status := ctx.Response.StatusCode(); status != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d body = %q, want 503 for a body cut short by the upstream", status, ctx.Response.Body())
+			}
+		})
+	}
+}
+
+func TestHTTPRouteKeepsBodylessResponsesWithContentLength(t *testing.T) {
+	// HEAD and 304 responses may carry a Content-Length without a body;
+	// they are complete and must not be mistaken for truncated bodies.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "5")
+		if r.URL.Path == "/items/unchanged" {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte("hello"))
+		}
+	}))
+	defer upstream.Close()
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Method: "*", Path: "/items/*", Target: upstream.URL})
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodHead, "/items/a", http.StatusOK},
+		{http.MethodGet, "/items/unchanged", http.StatusNotModified},
+		{http.MethodGet, "/items/a", http.StatusOK},
+	} {
+		resp, err := gw.app.Test(httptest.NewRequest(tc.method, tc.path, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s %s = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
 	}
 }
