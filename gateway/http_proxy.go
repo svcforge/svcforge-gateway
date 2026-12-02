@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/svcforge/service-forge/core/config"
@@ -33,10 +34,18 @@ type httpProxy struct {
 	pipelines []*pipelineClient
 }
 
+// pooledConnWaitTimeout bounds how long a request waits for a pooled upstream
+// connection once fasthttp's per-host limit (512) is reached. A route timeout
+// shorter than this ends the wait first and answers 504. Without a wait,
+// fasthttp fails the request at once with ErrNoFreeConns, which surfaced as
+// 503s at 1024 client connections.
+const pooledConnWaitTimeout = 30 * time.Second
+
 func newHTTPProxy() *httpProxy {
 	return &httpProxy{client: &fasthttp.Client{
 		NoDefaultUserAgentHeader: true,
 		DisablePathNormalizing:   true,
+		MaxConnWaitTimeout:       pooledConnWaitTimeout,
 	}}
 }
 
@@ -147,10 +156,10 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 	req.Header.SetBytesV("X-Forwarded-Proto", uri.Scheme())
 	stripRequestHopHeaders(&req.Header)
 
-	// Pipelining is limited to idempotent bodyless requests; everything else,
-	// and overflow when every pipelined connection is full, uses the pool.
-	// The pipeline writes straight into the client response, avoiding a
-	// second header copy; it only touches it on success.
+	// Requests that wait for 100 Continue, and overflow when every pipelined
+	// connection is full, use the keep-alive pool; everything else is
+	// pipelined. The pipeline writes straight into the client response,
+	// avoiding a second header copy; it only touches it on success.
 	requestID := strings.Clone(c.GetRespHeader(fiber.HeaderXRequestID))
 	err := errPipelineSaturated
 	if pipelineable(req) {

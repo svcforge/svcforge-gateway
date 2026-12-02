@@ -53,8 +53,11 @@ targets, and pipelines requests: each route shares two upstream
 connections, and concurrent requests are written and read in batches, which
 cuts per-request socket system calls. Requests that wait for a
 `100 Continue` response, and overflow beyond 64 in-flight requests per
-connection, use a regular keep-alive connection pool. A request timeout
-closes its connection. The client-to-gateway protocol is unaffected.
+connection, use a regular keep-alive connection pool. The pool opens at
+most 512 connections per upstream host; further requests wait for a free
+connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
+A request timeout closes its connection. The client-to-gateway protocol is
+unaffected.
 
 When a pipelined connection fails, every request on it that is still
 waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS
