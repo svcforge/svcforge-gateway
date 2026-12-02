@@ -58,6 +58,12 @@ type pipelineClient struct {
 	keptBodyBytes  atomic.Int64
 	keptBodyBudget int64
 
+	// dialFunc replaces dial in tests. After a failed dial, requests that
+	// need a new connection fail with that error for dialBackoff.
+	dialFunc    func() (net.Conn, error)
+	dialBackoff time.Duration
+	dialFailure atomic.Pointer[dialFailure]
+
 	mu        sync.Mutex // serializes dials and conn list updates
 	tlsConfig *tls.Config
 	conns     atomic.Pointer[[]*pipeConn]
@@ -125,6 +131,7 @@ func newPipelineClient(addr string) *pipelineClient {
 		stallAfter:     pipelineStallAfter,
 		bypassFor:      pipelineBypassFor,
 		rampEvery:      pipelineRampEvery,
+		dialBackoff:    pipelineDialBackoff,
 		freeCalls:      make(chan *pipeCall, pipelineFreeCalls),
 		keptBodyBudget: pipelineKeptBodyBytes,
 	}
@@ -151,15 +158,6 @@ func (c *pipelineClient) setTLSConfig(cfg *tls.Config) {
 	c.mu.Lock()
 	c.tlsConfig = next
 	c.mu.Unlock()
-}
-
-// dial opens a new upstream connection; callers hold c.mu.
-func (c *pipelineClient) dial() (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: c.dialTimeout}
-	if c.tlsConfig == nil {
-		return dialer.Dial("tcp", c.addr)
-	}
-	return tls.DialWithDialer(dialer, "tcp", c.addr, c.tlsConfig)
 }
 
 // Do sends req and fills resp. A zero timeout waits indefinitely. A request
@@ -214,6 +212,12 @@ func (c *pipelineClient) pick() (*pipeConn, int32, error) {
 		}
 		return best, limit, nil
 	}
+	// A new connection is needed. While a recent dial failure backs off,
+	// fail without taking the lock, which would queue every request behind
+	// one dial at a time.
+	if err := c.dialBackingOff(now); err != nil {
+		return orDialError(best, limit, err)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -227,12 +231,12 @@ func (c *pipelineClient) pick() (*pipeConn, int32, error) {
 		}
 		return best, limit, nil
 	}
-	conn, err := c.dial()
+	if err := c.dialBackingOff(monoNow()); err != nil {
+		return orDialError(best, limit, err)
+	}
+	conn, err := c.dialConn()
 	if err != nil {
-		if best != nil && best.inflight.Load() < limit {
-			return best, limit, nil
-		}
-		return nil, 0, err
+		return orDialError(best, limit, err)
 	}
 	pc := newPipeConn(c, conn)
 	current := *c.conns.Load()

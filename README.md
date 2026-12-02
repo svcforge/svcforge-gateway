@@ -56,7 +56,10 @@ cuts per-request socket system calls. Requests that wait for a
 connection, use a regular keep-alive connection pool. The pool opens at
 most 1024 connections per upstream host; further requests wait for a free
 connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
-A request timeout closes its connection. A response whose body ends before
+A request timeout closes its connection. When opening an upstream connection
+fails, for example because the upstream is down, requests on that route that
+need a new connection fail at once with 503 for the next 100 ms; then one
+request tries to connect again. A response whose body ends before
 its `Content-Length` (for example because the upstream reset the
 connection) is treated as a failed request, never forwarded as a success.
 The client-to-gateway protocol is unaffected.
