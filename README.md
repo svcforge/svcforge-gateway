@@ -70,12 +70,20 @@ them: the client receives 503, or 504 after a timeout, and should retry
 only if the operation is idempotent, for example by sending an idempotency
 key.
 
-Pipelining has two requirements. The upstream, and anything between it and
-the gateway, must handle HTTP/1.1 pipelined requests correctly; common
-servers such as Go `net/http`, fasthttp and nginx do. And because responses
-on a connection return in order, a slow response delays the responses
-queued behind it, so give HTTP routes a `timeout` and avoid routing slow or
-long-polling endpoints through the gateway. The
+The upstream, and anything between it and the gateway, must handle HTTP/1.1
+pipelined requests correctly; common servers such as Go `net/http`,
+fasthttp and nginx do. Upstreams answer the requests on one connection in
+order, so a slow response would delay every request queued behind it. The
+gateway watches for this: when a pipelined connection has waited more than
+20 ms for a response, the route stops pipelining for 5 seconds and sends
+every request through the keep-alive pool, where each request has its own
+connection. Pipelining then resumes with one in-flight request per
+connection, doubling every 100 ms up to 64, so at most a few requests can
+queue behind the next slow response before it is noticed. Requests already
+queued behind a slow response still wait for it. An upstream that usually
+takes longer than 20 ms per response (a remote network, a database behind
+it) keeps its route on the pool, with one connection per concurrent
+request. Give HTTP routes a `timeout`. The
 [December 2026 results](bench/results-2026-12-01.md) show the throughput for
 GET and POST requests. HTTP/2 upstreams (h2c and ALPN `h2`) were measured
 during development and removed because they were slower than pipelined

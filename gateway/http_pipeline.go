@@ -37,6 +37,16 @@ type pipelineClient struct {
 	// serverName is the TLS server name for https:// upstreams; empty for
 	// plain http://.
 	serverName string
+	// stallAfter, bypassFor and rampEvery implement head-of-line
+	// protection: once a connection has waited longer than stallAfter for a
+	// response, every request for bypassFor goes to the keep-alive pool
+	// instead. Pipelining then resumes with one in-flight request per
+	// connection, doubling every rampEvery up to maxInflight, so requests
+	// cannot pile up behind a slow response before the next stall shows.
+	stallAfter  time.Duration
+	bypassFor   time.Duration
+	rampEvery   time.Duration
+	bypassUntil atomic.Int64 // monoNow; pick bypasses the pipeline until then
 
 	mu        sync.Mutex // serializes dials and conn list updates
 	tlsConfig *tls.Config
@@ -50,11 +60,30 @@ const (
 	pipelineReadBufferSize     = 16 << 10
 	pipelineWriteBufferSize    = 4 << 10
 	pipelineDialTimeout        = 3 * time.Second
+	// Upstreams answer pipelined requests on a connection one at a time, so
+	// a slow response delays every request queued behind it. A connection
+	// still waiting after pipelineStallAfter holds a slow request, and the
+	// route stops pipelining for pipelineBypassFor. The threshold sits well
+	// above the few milliseconds a reader can go unscheduled on a saturated
+	// gateway: at 2ms such delays started bypasses under plain load and cost
+	// 18% of throughput.
+	pipelineStallAfter = 20 * time.Millisecond
+	pipelineBypassFor  = 5 * time.Second
+	pipelineRampEvery  = 100 * time.Millisecond // 64 in flight after 600ms
 )
 
+// pipelineEpoch anchors monoNow. It starts a nanosecond in the past so that
+// monoNow is never 0, which marks "unset" in bypassUntil and waitingSince.
+var pipelineEpoch = time.Now().Add(-time.Nanosecond)
+
+// monoNow is monotonic time in nanoseconds: unlike UnixNano, a wall-clock
+// step cannot make a connection look stalled or hold a route in bypass.
+func monoNow() int64 { return int64(time.Since(pipelineEpoch)) }
+
 var (
-	// errPipelineSaturated means every connection is at its in-flight limit;
-	// the caller should fall back to a non-pipelined client.
+	// errPipelineSaturated means the pipeline should not take the request:
+	// every connection is at its in-flight limit, or a stalled connection
+	// put the route in bypass. The caller falls back to the keep-alive pool.
 	errPipelineSaturated = errors.New("http pipeline saturated")
 	errPipelineClosed    = errors.New("http pipeline client closed")
 )
@@ -79,6 +108,9 @@ func newPipelineClient(addr string) *pipelineClient {
 		maxConns:    defaultPipelineConns,
 		maxInflight: defaultPipelineMaxInflight,
 		dialTimeout: pipelineDialTimeout,
+		stallAfter:  pipelineStallAfter,
+		bypassFor:   pipelineBypassFor,
+		rampEvery:   pipelineRampEvery,
 	}
 	c.conns.Store(&[]*pipeConn{})
 	return c
@@ -125,11 +157,11 @@ func (c *pipelineClient) Do(req *fasthttp.Request, resp *fasthttp.Response, time
 		deadline = time.Now().Add(timeout)
 	}
 	for attempt := 0; ; attempt++ {
-		pc, err := c.pick()
+		pc, limit, err := c.pick()
 		if err != nil {
 			return err
 		}
-		err = pc.roundTrip(req, resp, deadline)
+		err = pc.roundTrip(req, resp, deadline, limit)
 		var retry *pipelineRetryError
 		if err == nil || attempt > 0 || !errors.As(err, &retry) || !(retry.unsent || idempotentRequest(req)) {
 			return err
@@ -141,34 +173,50 @@ func (c *pipelineClient) Do(req *fasthttp.Request, resp *fasthttp.Response, time
 }
 
 // pick returns the live connection with the fewest in-flight requests,
-// dialing a new one while below maxConns and every connection is busy.
-func (c *pipelineClient) pick() (*pipeConn, error) {
-	best, n := leastLoaded(*c.conns.Load())
+// dialing a new one while below maxConns and every connection is busy, and
+// the in-flight limit the request must respect. It returns
+// errPipelineSaturated, sending the request to the keep-alive pool, while
+// the route is in bypass or every connection is at the limit, and starts a
+// bypass when a connection is stalled on a slow response.
+func (c *pipelineClient) pick() (*pipeConn, int32, error) {
+	now := monoNow()
+	until := c.bypassUntil.Load()
+	if now < until {
+		return nil, 0, errPipelineSaturated
+	}
+	conns := *c.conns.Load()
+	best, stalled := c.scan(conns, now)
+	if stalled {
+		c.bypassUntil.Store(now + int64(c.bypassFor))
+		return nil, 0, errPipelineSaturated
+	}
+	limit := c.inflightLimit(now, until)
+	n := len(conns)
 	if best != nil && (best.inflight.Load() == 0 || n >= c.maxConns) {
-		if best.inflight.Load() >= c.maxInflight {
-			return nil, errPipelineSaturated
+		if best.inflight.Load() >= limit {
+			return nil, 0, errPipelineSaturated
 		}
-		return best, nil
+		return best, limit, nil
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, errPipelineClosed
+		return nil, 0, errPipelineClosed
 	}
 	best, n = leastLoaded(*c.conns.Load())
 	if best != nil && (best.inflight.Load() == 0 || n >= c.maxConns) {
-		if best.inflight.Load() >= c.maxInflight {
-			return nil, errPipelineSaturated
+		if best.inflight.Load() >= limit {
+			return nil, 0, errPipelineSaturated
 		}
-		return best, nil
+		return best, limit, nil
 	}
 	conn, err := c.dial()
 	if err != nil {
-		if best != nil && best.inflight.Load() < c.maxInflight {
-			return best, nil
+		if best != nil && best.inflight.Load() < limit {
+			return best, limit, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	pc := newPipeConn(c, conn)
 	current := *c.conns.Load()
@@ -176,7 +224,38 @@ func (c *pipelineClient) pick() (*pipeConn, error) {
 	next = append(append(next, current...), pc)
 	c.conns.Store(&next)
 	go pc.readLoop()
-	return pc, nil
+	return pc, limit, nil
+}
+
+// inflightLimit is the per-connection in-flight limit at now, for a bypass
+// that ends at until: 1 when it has just ended, doubling every rampEvery,
+// and maxInflight once ramped up or if the route never stalled (until 0).
+func (c *pipelineClient) inflightLimit(now, until int64) int32 {
+	if until == 0 || now < until || c.rampEvery <= 0 {
+		return c.maxInflight
+	}
+	steps := (now - until) / int64(c.rampEvery)
+	if steps >= 31 {
+		return c.maxInflight
+	}
+	return min(int32(1)<<steps, c.maxInflight)
+}
+
+// scan returns the connection with the fewest in-flight requests, in one
+// pass with the check whether any connection has been waiting longer than
+// stallAfter for its next response, so requests queued on it would wait
+// behind a slow one.
+func (c *pipelineClient) scan(conns []*pipeConn, now int64) (best *pipeConn, stalled bool) {
+	var bestLoad int32
+	for _, pc := range conns {
+		if since := pc.waitingSince.Load(); since != 0 && now-since > int64(c.stallAfter) {
+			return nil, true
+		}
+		if load := pc.inflight.Load(); best == nil || load < bestLoad {
+			best, bestLoad = pc, load
+		}
+	}
+	return best, false
 }
 
 func leastLoaded(conns []*pipeConn) (*pipeConn, int) {
@@ -220,8 +299,11 @@ type pipeConn struct {
 	client   *pipelineClient
 	conn     net.Conn
 	inflight atomic.Int32
-	calls    chan *pipeCall // FIFO of written requests awaiting a response
-	readDone chan struct{}
+	// waitingSince is when the reader started waiting on the network for the
+	// response it is reading (monoNow), or 0 while it is not waiting.
+	waitingSince atomic.Int64
+	calls        chan *pipeCall // FIFO of written requests awaiting a response
+	readDone     chan struct{}
 
 	mu       sync.Mutex // guards everything below
 	bw       *bufio.Writer
@@ -252,10 +334,10 @@ func newPipeConn(client *pipelineClient, conn net.Conn) *pipeConn {
 	return pc
 }
 
-func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time) error {
+func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time, limit int32) error {
 	call := acquirePipeCall()
 	call.resp.SkipBody = req.Header.IsHead()
-	if err := pc.send(req, call); err != nil {
+	if err := pc.send(req, call, limit); err != nil {
 		releasePipeCall(call)
 		return err
 	}
@@ -272,17 +354,17 @@ func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, de
 	return err
 }
 
-// send serializes req onto the connection and, unless another caller is
-// already flushing, writes every pending request with as few syscalls as
-// possible.
-func (pc *pipeConn) send(req *fasthttp.Request, call *pipeCall) error {
+// send serializes req onto the connection, unless it already has limit
+// requests in flight, and, unless another caller is already flushing, writes
+// every pending request with as few syscalls as possible.
+func (pc *pipeConn) send(req *fasthttp.Request, call *pipeCall, limit int32) error {
 	pc.mu.Lock()
 	if pc.dead != nil {
 		err := pc.dead
 		pc.mu.Unlock()
 		return &pipelineRetryError{cause: err, unsent: true}
 	}
-	if pc.inflight.Load() >= pc.client.maxInflight {
+	if pc.inflight.Load() >= limit {
 		pc.mu.Unlock()
 		return errPipelineSaturated
 	}
@@ -363,7 +445,16 @@ func (pc *pipeConn) readLoop() {
 			err = errPipelineClosed
 			break
 		}
+		// A response already in the buffer cannot stall; timing only reads
+		// that may block keeps pipelined bursts off the clock.
+		timed := br.Buffered() == 0
+		if timed {
+			pc.waitingSince.Store(monoNow())
+		}
 		readErr := call.resp.Read(br)
+		if timed {
+			pc.waitingSince.Store(0)
+		}
 		if readErr == nil {
 			readErr = checkBodyComplete(&call.resp, call.resp.SkipBody)
 		}

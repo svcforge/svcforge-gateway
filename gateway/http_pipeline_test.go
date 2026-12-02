@@ -21,6 +21,10 @@ func newPipelineTestServer(t *testing.T, handler http.HandlerFunc) (*httptest.Se
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client := newPipelineClient(strings.TrimPrefix(server.URL, "http://"))
+	// These tests call the client directly, with no pool to fall back to, so
+	// a slow read on a loaded machine must not start a bypass. Stall tests
+	// lower it again.
+	client.stallAfter = time.Hour
 	t.Cleanup(client.Close)
 	return server, client
 }
@@ -278,5 +282,212 @@ func TestIdempotentRequest(t *testing.T) {
 	req.SetBodyString("x")
 	if idempotentRequest(req) {
 		t.Error("GET with a body must not be resent")
+	}
+}
+
+// startSlowFastUpstream answers /slow after release is closed and anything
+// else at once. Go's HTTP server, like most, handles pipelined requests on
+// one connection one at a time, in order.
+func startSlowFastUpstream(t *testing.T) (url string, slowArrived *atomic.Int32, release chan struct{}) {
+	t.Helper()
+	slowArrived = new(atomic.Int32)
+	release = make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/slow") {
+			slowArrived.Add(1)
+			<-release
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		upstream.Close()
+	})
+	return upstream.URL, slowArrived, release
+}
+
+func TestHTTPRouteFastRequestsDoNotWaitBehindSlowPipelinedRequests(t *testing.T) {
+	// The route's only pipelined connection is stuck on a slow response.
+	// Fast requests on the same route must not queue behind it (head-of-line
+	// blocking): the route has to notice the stall and use the pool.
+	target, slowArrived, release := startSlowFastUpstream(t)
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/r/*", Target: target})
+	gw.httpProxy.pipelines[0].maxConns = 1
+
+	slow := getStatuses(t, gw, "/r/slow", 1)
+	for deadline := time.Now().Add(2 * time.Second); slowArrived.Load() < 1 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if slowArrived.Load() != 1 {
+		t.Fatal("slow request did not reach the upstream")
+	}
+	time.Sleep(gw.httpProxy.pipelines[0].stallAfter + 10*time.Millisecond) // visibly stalled
+
+	start := time.Now()
+	fast := getStatuses(t, gw, "/r/fast", 20)
+	for range 20 {
+		if status := <-fast; status != http.StatusOK {
+			t.Fatalf("fast status = %d", status)
+		}
+	}
+	if waited := time.Since(start); waited > 500*time.Millisecond {
+		t.Fatalf("fast requests took %v behind a stalled slow request, want well under the slow response time", waited)
+	}
+	close(release)
+	if status := <-slow; status != http.StatusOK {
+		t.Fatalf("slow status = %d", status)
+	}
+}
+
+func TestHTTPRouteResumesPipeliningAfterStallBypass(t *testing.T) {
+	target, slowArrived, release := startSlowFastUpstream(t)
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/r/*", Target: target})
+	pipeline := gw.httpProxy.pipelines[0]
+	pipeline.maxConns = 1
+	pipeline.bypassFor = time.Hour
+
+	slow := getStatuses(t, gw, "/r/slow", 1)
+	for deadline := time.Now().Add(2 * time.Second); slowArrived.Load() < 1 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(pipeline.stallAfter + 10*time.Millisecond)
+	if status := <-getStatuses(t, gw, "/r/fast", 1); status != http.StatusOK {
+		t.Fatalf("fast status during stall = %d", status)
+	}
+	if _, _, err := pipeline.pick(); !errors.Is(err, errPipelineSaturated) {
+		t.Fatalf("pick during bypass = %v, want errPipelineSaturated", err)
+	}
+
+	close(release)
+	if status := <-slow; status != http.StatusOK {
+		t.Fatalf("slow status = %d", status)
+	}
+	pipeline.bypassUntil.Store(0) // end the bypass; the ramp has its own test
+	if _, _, err := pipeline.pick(); err != nil {
+		t.Fatalf("pick after bypass = %v, want a pipelined connection", err)
+	}
+	if status := <-getStatuses(t, gw, "/r/fast", 1); status != http.StatusOK {
+		t.Fatalf("fast status after bypass = %d", status)
+	}
+}
+
+// stallAndRecover puts client into bypass with a request that blocks until
+// it is released, then waits until that request is done and the bypass is
+// over. stallAfter must be short enough for the blocked request to stall.
+func stallAndRecover(t *testing.T, client *pipelineClient, server *httptest.Server, release chan<- struct{}) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := pipelineGet(t, client, server, http.MethodGet, "/blocked", 2*time.Second)
+		done <- err
+	}()
+	waitInflight(t, client, 1)
+	time.Sleep(client.stallAfter + 5*time.Millisecond)
+	if _, _, err := client.pick(); !errors.Is(err, errPipelineSaturated) {
+		t.Fatalf("pick on a stalled connection = %v, want errPipelineSaturated", err)
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatalf("blocked request: %v", err)
+	}
+	time.Sleep(client.bypassFor + 10*time.Millisecond)
+}
+
+func waitInflight(t *testing.T, client *pipelineClient, want int32) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Second); ; {
+		conns := *client.conns.Load()
+		if len(conns) == 1 && conns[0].inflight.Load() == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connection never had %d in-flight requests", want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func newBlockingPipeline(t *testing.T) (*httptest.Server, *pipelineClient, chan struct{}) {
+	t.Helper()
+	release, stop := make(chan struct{}), make(chan struct{})
+	server, client := newPipelineTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/blocked" {
+			select {
+			case <-release:
+			case <-stop:
+			}
+		}
+		_, _ = io.WriteString(w, "ok")
+	})
+	t.Cleanup(func() { close(stop) }) // runs before server.Close
+	client.maxConns = 1
+	client.stallAfter = 5 * time.Millisecond
+	client.bypassFor = 30 * time.Millisecond
+	return server, client, release
+}
+
+func TestPipelineClientProbesOneRequestPerConnAfterBypass(t *testing.T) {
+	// Right after a bypass the upstream may still answer slowly, so a
+	// connection takes one request at a time: nothing can queue behind a
+	// slow response before the stall is noticed again.
+	server, client, release := newBlockingPipeline(t)
+	client.rampEvery = time.Hour
+	stallAndRecover(t, client, server, release)
+
+	client.stallAfter = time.Hour // isolate the probe limit from stall detection
+	done := make(chan error, 1)
+	go func() {
+		_, err := pipelineGet(t, client, server, http.MethodGet, "/blocked", 2*time.Second)
+		done <- err
+	}()
+	waitInflight(t, client, 1)
+	if _, err := pipelineGet(t, client, server, http.MethodGet, "/fast", time.Second); !errors.Is(err, errPipelineSaturated) {
+		t.Fatalf("second request during probe = %v, want errPipelineSaturated", err)
+	}
+	release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatalf("blocked request: %v", err)
+	}
+}
+
+func TestPipelineClientRampsInflightLimitAfterBypass(t *testing.T) {
+	// Pipelining restarts after a bypass the way stallAndRecover shows; the
+	// ramp itself is checked against fixed times.
+	server, client, release := newBlockingPipeline(t)
+	client.rampEvery = time.Hour
+	stallAndRecover(t, client, server, release)
+	if got := client.inflightLimit(monoNow(), client.bypassUntil.Load()); got != 1 {
+		t.Fatalf("limit right after a real bypass = %d, want 1", got)
+	}
+
+	client.rampEvery = 100 * time.Millisecond
+	step := int64(client.rampEvery)
+	const until = int64(10 * time.Second)
+	for _, tc := range []struct {
+		now  int64
+		want int32
+	}{
+		{until - 1, client.maxInflight}, // still in bypass; pick rejects first
+		{until, 1},
+		{until + step - 1, 1},
+		{until + step, 2},
+		{until + 2*step, 4},
+		{until + 6*step, client.maxInflight},
+		{until + 40*step, client.maxInflight},
+	} {
+		if got := client.inflightLimit(tc.now, until); got != tc.want {
+			t.Errorf("inflightLimit(until%+d) = %d, want %d", tc.now-until, got, tc.want)
+		}
+	}
+	if got := client.inflightLimit(until, 0); got != client.maxInflight {
+		t.Errorf("limit without a bypass = %d, want %d", got, client.maxInflight)
+	}
+	client.rampEvery = 0
+	if got := client.inflightLimit(until, until); got != client.maxInflight {
+		t.Errorf("limit with ramping off = %d, want %d", got, client.maxInflight)
 	}
 }
