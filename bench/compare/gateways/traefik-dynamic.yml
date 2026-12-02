@@ -1,0 +1,11 @@
+http:
+  routers:
+    bench:
+      rule: "PathPrefix(`/api/http/`)"
+      service: backend
+      entryPoints: [web]
+  services:
+    backend:
+      loadBalancer:
+        servers:
+          - url: "http://sfb-backend:9101"

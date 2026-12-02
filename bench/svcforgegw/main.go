@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	_ "expvar" // /debug/vars memstats: bench/compare derives allocs per request
 	"flag"
 	"log"
 	"net/http"
@@ -31,7 +32,7 @@ func main() {
 	target := flag.String("target", "127.0.0.1:9100", "grpc backend target")
 	httpTarget := flag.String("http-target", "", "optional HTTP backend URL")
 	plugins := flag.String("plugins", "", `plugin profile: "" or "core"`)
-	profileAddr := flag.String("pprof-addr", "", "optional loopback pprof listen address")
+	profileAddr := flag.String("pprof-addr", "", "optional pprof and expvar listen address")
 	flag.Parse()
 	if *profileAddr != "" {
 		go func() { log.Print(http.ListenAndServe(*profileAddr, nil)) }()

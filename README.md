@@ -141,3 +141,46 @@ For CPU profiling, the benchmark gateway accepts `-pprof-addr
 `curl -o cpu.pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'`
 and inspect it with `go tool pprof -top cpu.pprof`. Bind this diagnostic
 endpoint only to loopback.
+
+### Gateway comparison
+
+`bash bench/compare/run.sh` compares svcforge with nginx, Envoy, Traefik
+and APISIX (pinned image versions in `bench/compare/lib.sh`), plus the
+backend without a gateway. Every process runs in Docker on one bridge
+network, so each gateway pays the same virtual-network cost. The gateway is
+pinned to CPUs `0..N-1` and runs N workers (`GOMAXPROCS`,
+`worker_processes` or `--concurrency`), the backend and `wrk` get their own
+CPUs, and access logs and plugins are off. Connections stay open for the
+whole run on every gateway (nginx and APISIX would otherwise close them
+after 1000 requests). All gateways run at once and sit idle except the one
+under load; each run measures them in a rotated order, so warming of the
+host does not favour one gateway. It measures:
+
+- concurrency scaling at 1, 16, 64, 128, 256, 512 and 1024 connections on
+  4 gateway cores (`BENCH_CONNECTIONS`, `BENCH_SWEEP_CORES`);
+- CPU scaling on 1, 2, 4 and 8 cores at 256 connections (`BENCH_CORES`,
+  `BENCH_SWEEP_CONNECTIONS`), with RPS per allotted core;
+- P50, P95, P99 and P99.9 latency (`bench/compare/latency.lua`);
+- CPU time each container used, from its cgroup, giving RPS per core
+  actually used and showing when the client or backend, not the gateway,
+  was the bottleneck;
+- svcforge allocations and bytes per request, from Go memstats of the
+  running gateway.
+
+Results go to `report.md`, `summary.csv` and `raw/` in a timestamped `/tmp`
+directory. `BENCH_GATEWAYS`, `BENCH_DURATION`, `BENCH_RUNS`, `BENCH_PATH`
+(for example `bytes/1024`) and `BENCH_METHOD=POST` narrow or change the
+matrix. The 8-core step needs about 12 CPUs in the Docker VM for the
+gateway, backend and client together; with fewer, lower `BENCH_CORES` or
+move `BENCH_BACKEND_CPUSET` and `BENCH_CLIENT_CPUSET`. The report marks
+points where the client or backend used more than 90% of its CPUs. `wrk`
+waits for each response before sending the next request, so its
+percentiles understate queueing delay; compare them across gateways rather
+than reading them as absolute service levels. See the
+[December 2026 comparison](bench/compare/results-2026-12-02.md) for
+results, including 503s from svcforge at 1024 connections that the pool
+wait fixed.
+
+`bash bench/alloc.sh` reports B/op and allocs/op from Go benchmarks of the
+HTTP proxy path (GET and POST, 15 B to 10 KiB) and of the gRPC proxy with
+each plugin chain.
