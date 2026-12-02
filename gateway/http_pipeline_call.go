@@ -15,9 +15,12 @@ const (
 	// pipelineFreeCalls bounds the finished calls a client keeps for reuse:
 	// one per request it can have in flight (defaultPipelineConns times
 	// defaultPipelineMaxInflight), so a busy route reuses every call.
-	pipelineFreeCalls = 128
+	pipelineFreeCalls = defaultPipelineConns * defaultPipelineMaxInflight
 	// pipelineMaxKeptBody is the largest body buffer a kept call holds on
-	// to, and pipelineKeptBodyBytes the total an idle route keeps.
+	// to, and pipelineKeptBodyBytes the total an idle route keeps: enough
+	// for 128 64 KiB buffers. Doubling it to cover all 256 calls removed
+	// the remaining 4 KiB per request of allocation at 256 client
+	// connections but did not raise throughput.
 	pipelineMaxKeptBody   = 256 << 10
 	pipelineKeptBodyBytes = 8 << 20
 )

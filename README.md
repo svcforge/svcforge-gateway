@@ -49,7 +49,7 @@ Use `method: "*"` to forward every HTTP method on the route. If omitted,
 an HTTP route defaults to GET.
 
 The gateway talks HTTP/1.1 to every upstream, over TLS for `https://`
-targets, and pipelines requests: each route shares two upstream
+targets, and pipelines requests: each route shares four upstream
 connections, and concurrent requests are written and read in batches, which
 cuts per-request socket system calls. Requests that wait for a
 `100 Continue` response, and overflow beyond 64 in-flight requests per

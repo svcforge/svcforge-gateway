@@ -65,7 +65,11 @@ type pipelineClient struct {
 }
 
 const (
-	defaultPipelineConns       = 2
+	// Upstreams answer the requests on one connection one at a time, so
+	// connections bound how many responses transfer in parallel: with 2,
+	// 64 KiB downloads at 64 client connections got 103k RPS against
+	// 118k with 4, while 15-byte responses stayed within 1%.
+	defaultPipelineConns       = 4
 	defaultPipelineMaxInflight = 64
 	pipelineReadBufferSize     = 16 << 10
 	pipelineWriteBufferSize    = 4 << 10
@@ -114,15 +118,14 @@ func (e *pipelineRetryError) Unwrap() error { return e.cause }
 
 func newPipelineClient(addr string) *pipelineClient {
 	c := &pipelineClient{
-		addr:        addr,
-		maxConns:    defaultPipelineConns,
-		maxInflight: defaultPipelineMaxInflight,
-		dialTimeout: pipelineDialTimeout,
-		stallAfter:  pipelineStallAfter,
-		bypassFor:   pipelineBypassFor,
-		rampEvery:   pipelineRampEvery,
-		freeCalls:   make(chan *pipeCall, pipelineFreeCalls),
-		// Enough to keep a 64 KiB buffer for every in-flight request.
+		addr:           addr,
+		maxConns:       defaultPipelineConns,
+		maxInflight:    defaultPipelineMaxInflight,
+		dialTimeout:    pipelineDialTimeout,
+		stallAfter:     pipelineStallAfter,
+		bypassFor:      pipelineBypassFor,
+		rampEvery:      pipelineRampEvery,
+		freeCalls:      make(chan *pipeCall, pipelineFreeCalls),
 		keptBodyBudget: pipelineKeptBodyBytes,
 	}
 	c.conns.Store(&[]*pipeConn{})
