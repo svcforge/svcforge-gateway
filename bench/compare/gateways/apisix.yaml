@@ -7,8 +7,29 @@ upstreams:
       size: 1024
       idle_timeout: 60
       requests: 1000000
+  - id: 2
+    type: roundrobin
+    nodes:
+      "sfb-backend:9101": 1
+    timeout: { connect: 1, send: 1, read: 1 }
+    keepalive_pool:
+      size: 1024
+      idle_timeout: 60
+      requests: 1000000
+  # Nothing listens on 9199: the "upstream down" fault scenario.
+  - id: 3
+    type: roundrobin
+    nodes:
+      "sfb-backend:9199": 1
+    timeout: { connect: 1, send: 1, read: 1 }
 routes:
   - id: 1
     uri: /api/http/*
     upstream_id: 1
+  - id: 2
+    uri: /api/fault/*
+    upstream_id: 2
+  - id: 3
+    uri: /api/down/*
+    upstream_id: 3
 #END

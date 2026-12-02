@@ -41,6 +41,8 @@ def read_run(path: pathlib.Path) -> dict:
         "rps_per_core_used": rps / used if used else 0.0,
         "backend_util": cpu["backend_usec"] / wrk["duration_us"] / cpu["backend_cores"],
         "client_util": cpu["client_usec"] / wrk["duration_us"] / cpu["client_cores"],
+        "mem_mib": cpu.get("gateway_mem_bytes", 0) / 2**20,
+        "mem_peak_mib": cpu.get("gateway_mem_peak_bytes", 0) / 2**20,
     }
     before, after = path.with_name(path.name + ".vars0.json"), path.with_name(path.name + ".vars1.json")
     if before.exists() and after.exists():
@@ -82,6 +84,11 @@ def summarize(directory: pathlib.Path) -> list[dict]:
     return rows
 
 
+def natural(name: str) -> list:
+    """Sort key putting svcforge-p5 before svcforge-p10."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+
+
 def fmt(value, digits=0) -> str:
     if value is None:
         return "-"
@@ -96,7 +103,7 @@ def table(headers: list[str], body: list[list[str]]) -> str:
 
 def render(rows: list[dict], sweep_cores: int, sweep_conn: int) -> str:
     index = {(r["gateway"], r["cores"], r["connections"]): r for r in rows}
-    names = sorted({r["gateway"] for r in rows if r["gateway"] != "direct"})
+    names = sorted({r["gateway"] for r in rows if r["gateway"] != "direct"}, key=natural)
     has_direct = any(r["gateway"] == "direct" for r in rows)
     out = []
 
@@ -126,17 +133,17 @@ def render(rows: list[dict], sweep_cores: int, sweep_conn: int) -> str:
     out.append(f"## Tail latency and CPU efficiency ({sweep_cores} cores, {sweep_conn} connections)\n")
     out.append(table(
         ["gateway", "RPS", "RPS min-max", "P50 ms", "P95 ms", "P99 ms", "P99.9 ms", "max ms", "CPU used (cores)",
-         "RPS/core used", "backend util", "client util", "error %", "notes"],
+         "RPS/core used", "mem MiB", "backend util", "client util", "error %", "notes"],
         [[r["gateway"], fmt(r["rps"]), f"{fmt(r['rps_min'])}-{fmt(r['rps_max'])}", fmt(r["p50_ms"], 3), fmt(r["p95_ms"], 3), fmt(r["p99_ms"], 3),
           fmt(r["p999_ms"], 3), fmt(r["max_ms"], 1), fmt(r["cpu_used"], 2), fmt(r["rps_per_core_used"]),
-          f"{r['backend_util']:.0%}", f"{r['client_util']:.0%}", fmt(r["error_pct"], 3), r["notes"]] for r in point]))
+          fmt(r["mem_mib"], 1), f"{r['backend_util']:.0%}", f"{r['client_util']:.0%}", fmt(r["error_pct"], 3), r["notes"]] for r in point]))
     out.append("")
 
-    alloc = [r for r in rows if "allocs_per_req" in r]
+    alloc = sorted((r for r in rows if "allocs_per_req" in r), key=lambda r: (natural(r["gateway"]), r["cores"], r["connections"]))
     if alloc:
         out.append("## svcforge allocations per request (Go memstats, whole process)\n")
-        out.append(table(["cores", "connections", "allocs/req", "B/req", "GC/s"],
-                         [[str(r["cores"]), str(r["connections"]), fmt(r["allocs_per_req"], 1),
+        out.append(table(["gateway", "cores", "connections", "allocs/req", "B/req", "GC/s"],
+                         [[r["gateway"], str(r["cores"]), str(r["connections"]), fmt(r["allocs_per_req"], 1),
                            fmt(r["bytes_per_req"]), fmt(r["gc_per_s"], 1)] for r in alloc]))
         out.append("")
 

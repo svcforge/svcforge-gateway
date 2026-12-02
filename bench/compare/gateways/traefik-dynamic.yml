@@ -4,8 +4,33 @@ http:
       rule: "PathPrefix(`/api/http/`)"
       service: backend
       entryPoints: [web]
+    fault:
+      rule: "PathPrefix(`/api/fault/`)"
+      service: backend-fault
+      entryPoints: [web]
+    down:
+      rule: "PathPrefix(`/api/down/`)"
+      service: down
+      entryPoints: [web]
+  serversTransports:
+    fault:
+      forwardingTimeouts:
+        dialTimeout: 1s
+        responseHeaderTimeout: 1s
+      maxIdleConnsPerHost: 2048
   services:
     backend:
       loadBalancer:
         servers:
           - url: "http://sfb-backend:9101"
+    backend-fault:
+      loadBalancer:
+        serversTransport: fault
+        servers:
+          - url: "http://sfb-backend:9101"
+    # Nothing listens on 9199: the "upstream down" fault scenario.
+    down:
+      loadBalancer:
+        serversTransport: fault
+        servers:
+          - url: "http://sfb-backend:9199"

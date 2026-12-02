@@ -194,3 +194,27 @@ wait fixed.
 `bash bench/alloc.sh` reports B/op and allocs/op from Go benchmarks of the
 HTTP proxy path (GET and POST, 15 B to 10 KiB) and of the gRPC proxy with
 each plugin chain.
+
+### Scenario benchmarks
+
+The other scripts in `bench/compare` share the same containers, CPU layout
+and gateway configurations:
+
+| Script | Gateways | Measures |
+| --- | --- | --- |
+| `payload.sh` | all | 64 KiB, 256 KiB and 1 MiB GET responses and POST bodies (`BENCH_SIZES`) at 64 connections: RPS, MiB/s, latency, CPU, memory |
+| `faults.sh` | all | upstream slower than the 1s timeout, connection dropped, body truncated, upstream down, recovery afterwards, slow requests sharing a route with fast ones, and 1024 connections against a 50ms upstream (backpressure) |
+| `plugins.sh` | svcforge | 0, 5, 10, 20 and 50 pass-through plugins (`BENCH_PLUGIN_COUNTS`) and the five core plugins: throughput, latency, allocations |
+| `stream.sh` | svcforge | WebSocket echo over a bidirectional gRPC stream (1 to 1024 connections) and server streams as SSE (1 to 256 clients) |
+| `soak.sh` | all | steady load for `BENCH_SOAK` (default `30m`; use `2h` or `24h`): throughput and latency drift, memory slope, open files, processes and threads, and svcforge goroutines and heap |
+
+Every gateway proxies `/api/fault/` with a 1-second upstream timeout and
+`/api/down/` to a port nothing listens on. nginx and APISIX keep request
+and response bodies up to 1 MiB in memory instead of temporary files.
+Streaming is measured on svcforge only because the other gateways do not
+bridge WebSocket or SSE to gRPC. Client-side TLS is not measured: the
+gateway listens for plain HTTP/1.1 only. `bash bench/compare/p1.sh` runs
+every scenario in turn (`BENCH_SOAKS` lists the soak durations, default
+`30m 2h`). See the
+[December 2026 P1 results](bench/compare/results-p1-2026-12-02.md),
+which do not yet include soak runs.
