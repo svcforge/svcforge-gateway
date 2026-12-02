@@ -53,10 +53,24 @@ func orDialError(best *pipeConn, limit int32, err error) (*pipeConn, int32, erro
 }
 
 // dial opens a new upstream connection, over TLS for https:// upstreams.
+// Callers hold c.mu.
 func (c *pipelineClient) dial() (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: c.dialTimeout}
-	if c.tlsConfig == nil {
-		return dialer.Dial("tcp", c.addr)
+	return dialUpstream(c.addr, c.dialTimeout, c.tlsConfig)
+}
+
+// dialUnlocked is dial for callers that do not hold c.mu, such as the
+// route's stream client.
+func (c *pipelineClient) dialUnlocked() (net.Conn, error) {
+	c.mu.Lock()
+	cfg := c.tlsConfig
+	c.mu.Unlock()
+	return dialUpstream(c.addr, c.dialTimeout, cfg)
+}
+
+func dialUpstream(addr string, timeout time.Duration, cfg *tls.Config) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: timeout}
+	if cfg == nil {
+		return dialer.Dial("tcp", addr)
 	}
-	return tls.DialWithDialer(dialer, "tcp", c.addr, c.tlsConfig)
+	return tls.DialWithDialer(dialer, "tcp", addr, cfg)
 }

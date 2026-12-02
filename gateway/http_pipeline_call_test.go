@@ -84,6 +84,11 @@ func TestPipelineClientReadsResponsesWithoutDesync(t *testing.T) {
 			first:  "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nnew",
 			method: http.MethodGet, status: 201, body: "new",
 		},
+		{
+			name:   "102 and 103 before the response",
+			first:  "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal",
+			method: http.MethodGet, status: 200, body: "final",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := startScriptedUpstream(t, tc.first)

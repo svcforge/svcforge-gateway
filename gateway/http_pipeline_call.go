@@ -98,14 +98,8 @@ func readResponse(resp *fasthttp.Response, br *bufio.Reader) error {
 	// Empty the body but keep its buffer: a response without a body must
 	// not carry the previous response's bytes.
 	resp.SwapBody(resp.SwapBody(nil)[:0])
-	if err := resp.Header.Read(br); err != nil {
+	if _, err := readFinalHeader(&resp.Header, br); err != nil {
 		return err
-	}
-	if resp.Header.StatusCode() == fasthttp.StatusContinue {
-		// The final response follows the 100 Continue interim response.
-		if err := resp.Header.Read(br); err != nil {
-			return err
-		}
 	}
 	if resp.SkipBody || !bodyAllowedForStatus(resp.Header.StatusCode()) {
 		// No body, so no trailer either, even if the header says chunked:
@@ -142,4 +136,28 @@ func bodyAllowedForStatus(status int) bool {
 func copyBody(resp *fasthttp.Response, body []byte) {
 	dst := resp.SwapBody(nil)
 	resp.SwapBody(append(dst[:0], body...))
+}
+
+// errUnexpectedSwitch is a 101 Switching Protocols the gateway never asked
+// for: it strips Upgrade from requests, so the connection is unusable.
+var errUnexpectedSwitch = errors.New("http upstream switched protocols unasked")
+
+// readFinalHeader reads response headers, skipping interim 1xx responses
+// (100 Continue, 102 Processing, 103 Early Hints): treating one as final
+// would leave the real response unread on the connection, to be taken as
+// the answer to the next request. interim reports that one was skipped.
+func readFinalHeader(h *fasthttp.ResponseHeader, br *bufio.Reader) (interim bool, err error) {
+	for {
+		if err := h.Read(br); err != nil {
+			return interim, err
+		}
+		status := h.StatusCode()
+		if status == fasthttp.StatusSwitchingProtocols {
+			return interim, errUnexpectedSwitch
+		}
+		if status >= 200 || status < 100 {
+			return interim, nil
+		}
+		interim = true
+	}
 }

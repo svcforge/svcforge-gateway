@@ -64,6 +64,28 @@ its `Content-Length` (for example because the upstream reset the
 connection) is treated as a failed request, never forwarded as a success.
 The client-to-gateway protocol is unaffected.
 
+Large responses are streamed. Once a route returns a body larger than
+256 KiB, its requests for the next 10 seconds use a separate keep-alive
+pool (at most 1024 connections, one request per connection), and bodies
+larger than 256 KiB, or of unknown length that grow past it, are passed to
+the client as they arrive instead of being held in memory. On such a
+route:
+
+- The route `timeout` covers sending the request and receiving the
+  response headers, plus the first 256 KiB of a body of unknown length.
+  After that, each read from the upstream and each write to the client
+  must make progress within 60 seconds (like nginx's
+  `proxy_read_timeout` and `send_timeout`).
+- Smaller bodies are read whole as before, and one cut short answers 503.
+  A streamed body cut short, by the upstream closing or resetting the
+  connection or by a timeout, closes the client connection: the status and
+  headers are already sent, and nginx, Envoy, Traefik and APISIX do the
+  same. Clients should check that a body matches its `Content-Length`, or
+  ended with the last chunk.
+- An HTTP/1.0 client receives a body of unknown length whole, with a
+  `Content-Length`, since it cannot read chunked encoding.
+- Trailers on a streamed chunked body are not forwarded.
+
 When a pipelined connection fails, every request on it that is still
 waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS
 requests, and requests that were never written, are resent once on a new
@@ -100,7 +122,7 @@ headers, upstream status codes and response bodies are passed through. Global
 and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
 
 This first HTTP step handles ordinary finite HTTP requests. HTTP routes do not
-yet support WebSocket upgrades, streaming responses, service discovery, retry,
+yet support WebSocket upgrades, streaming request bodies, service discovery, retry,
 circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.
 
 ## Performance benchmarks

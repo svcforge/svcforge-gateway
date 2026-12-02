@@ -25,6 +25,7 @@ type httpRoute struct {
 	cfg      config.GatewayRouteConfig
 	target   *url.URL
 	pipeline *pipelineClient
+	stream   *streamClient
 	// uriPrefix is scheme://host/basePath, precomputed for the hot path.
 	uriPrefix string
 }
@@ -32,6 +33,8 @@ type httpRoute struct {
 type httpProxy struct {
 	client    *fasthttp.Client
 	pipelines []*pipelineClient
+	// streams holds each route's stream client, for close and tests.
+	streams []*streamClient
 }
 
 const (
@@ -93,6 +96,9 @@ func (p *httpProxy) close() {
 	for _, pipeline := range p.pipelines {
 		pipeline.Close()
 	}
+	for _, stream := range p.streams {
+		stream.Close()
+	}
 }
 
 func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
@@ -122,6 +128,9 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 		route.pipeline.serverName = target.Hostname()
 		route.pipeline.setTLSConfig(nil)
 	}
+	// The stream client dials through the pipeline client, so both share
+	// its TLS configuration.
+	route.stream = newStreamClient(route.pipeline.dialUnlocked)
 	route.uriPrefix = target.Scheme + "://" + target.Host + strings.TrimSuffix(target.EscapedPath(), "/")
 	return route, nil
 }
@@ -136,6 +145,7 @@ func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRout
 		return err
 	}
 	proxy.pipelines = append(proxy.pipelines, route.pipeline)
+	proxy.streams = append(proxy.streams, route.stream)
 	g.registerPluginSkip(route.cfg)
 	handlers, err := g.buildRoutePlugins(cfg, route.cfg)
 	if err != nil {
@@ -190,9 +200,13 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 	// pipelined. The pipeline writes straight into the client response,
 	// avoiding a second header copy; it only touches it on success.
 	requestID := strings.Clone(c.GetRespHeader(fiber.HeaderXRequestID))
+	if pipelineable(req) && route.stream.active(monoNow()) {
+		return p.invokeStream(c, route, req, resp, requestID)
+	}
 	err := errPipelineSaturated
 	if pipelineable(req) {
 		if err = route.pipeline.Do(req, c.Response(), route.cfg.Timeout); err == nil {
+			route.stream.noteBody(len(c.Response().Body()))
 			stripResponseHopHeaders(&c.Response().Header)
 			if requestID != "" {
 				c.Set(fiber.HeaderXRequestID, requestID)
@@ -211,11 +225,9 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, fasthttp.ErrTimeout) {
-			return nil, sferrors.New(sferrors.CodeDeadlineExceeded, "http upstream timed out").WithCause(err)
-		}
-		return nil, sferrors.New(sferrors.CodeUnavailable, "http upstream unavailable").WithCause(err)
+		return nil, upstreamError(err)
 	}
+	route.stream.noteBody(len(resp.Body()))
 	stripResponseHopHeaders(&resp.Header)
 	resp.Header.CopyTo(&c.Response().Header)
 	// Exchange body buffers instead of dropping one, so neither pooled
@@ -225,6 +237,54 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		c.Set(fiber.HeaderXRequestID, requestID)
 	}
 	return handledResponse{}, nil
+}
+
+// invokeStream forwards a request on a route in streaming mode. A large
+// response body streams to the client after the handler returns; a small
+// one is forwarded like a pooled response.
+func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, req *fasthttp.Request, resp *fasthttp.Response, requestID string) (any, error) {
+	var deadline time.Time
+	if route.cfg.Timeout > 0 {
+		deadline = time.Now().Add(route.cfg.Timeout)
+	}
+	result, err := route.stream.Do(req, resp, deadline)
+	if err != nil {
+		return nil, upstreamError(err)
+	}
+	stripResponseHopHeaders(&resp.Header)
+	resp.Header.CopyTo(&c.Response().Header)
+	if result.body != nil && result.length < 0 && !c.Request().Header.IsHTTP11() {
+		// HTTP/1.0 clients cannot take a chunked body, the only framing
+		// for a stream of unknown length: read it whole instead.
+		err = result.body.readAll(resp)
+		result.body.Close()
+		if err != nil {
+			return nil, upstreamError(err)
+		}
+		result.body = nil
+	}
+	if result.body != nil {
+		route.stream.noteBody(-1)
+		result.body.clientConn = c.Context().Conn()
+		// fasthttp closes the body once written, or when the response is
+		// discarded, which releases the upstream connection.
+		c.Context().SetBodyStream(result.body, result.length)
+	} else {
+		resp.SwapBody(c.Response().SwapBody(resp.SwapBody(nil))[:0])
+	}
+	if requestID != "" {
+		c.Set(fiber.HeaderXRequestID, requestID)
+	}
+	return handledResponse{}, nil
+}
+
+// upstreamError maps a failed upstream request to 504 for a timeout and 503
+// otherwise.
+func upstreamError(err error) error {
+	if errors.Is(err, fasthttp.ErrTimeout) {
+		return sferrors.New(sferrors.CodeDeadlineExceeded, "http upstream timed out").WithCause(err)
+	}
+	return sferrors.New(sferrors.CodeUnavailable, "http upstream unavailable").WithCause(err)
 }
 
 var uriBufPool = sync.Pool{New: func() any {
