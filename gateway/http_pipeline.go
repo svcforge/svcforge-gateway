@@ -48,6 +48,16 @@ type pipelineClient struct {
 	rampEvery   time.Duration
 	bypassUntil atomic.Int64 // monoNow; pick bypasses the pipeline until then
 
+	// freeCalls keeps finished calls, with their body buffers, for reuse.
+	// Unlike a sync.Pool it is not emptied by GC: with large responses, a
+	// pool emptied by frequent GCs meant a new body buffer per response,
+	// which made GC more frequent still.
+	freeCalls chan *pipeCall
+	// keptBodyBytes is the body buffer capacity held by calls in freeCalls,
+	// at most keptBodyBudget.
+	keptBodyBytes  atomic.Int64
+	keptBodyBudget int64
+
 	mu        sync.Mutex // serializes dials and conn list updates
 	tlsConfig *tls.Config
 	conns     atomic.Pointer[[]*pipeConn]
@@ -111,6 +121,9 @@ func newPipelineClient(addr string) *pipelineClient {
 		stallAfter:  pipelineStallAfter,
 		bypassFor:   pipelineBypassFor,
 		rampEvery:   pipelineRampEvery,
+		freeCalls:   make(chan *pipeCall, pipelineFreeCalls),
+		// Enough to keep a 64 KiB buffer for every in-flight request.
+		keptBodyBudget: pipelineKeptBodyBytes,
 	}
 	c.conns.Store(&[]*pipeConn{})
 	return c
@@ -335,10 +348,10 @@ func newPipeConn(client *pipelineClient, conn net.Conn) *pipeConn {
 }
 
 func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time, limit int32) error {
-	call := acquirePipeCall()
+	call := pc.client.acquireCall()
 	call.resp.SkipBody = req.Header.IsHead()
 	if err := pc.send(req, call, limit); err != nil {
-		releasePipeCall(call)
+		pc.client.releaseCall(call)
 		return err
 	}
 	if err := pc.wait(call, deadline); err != nil {
@@ -347,10 +360,9 @@ func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, de
 	err := call.err
 	if err == nil {
 		call.resp.Header.CopyTo(&resp.Header)
-		body := call.resp.SwapBody(resp.SwapBody(nil))
-		resp.SwapBody(body)
+		copyBody(resp, call.resp.Body())
 	}
-	releasePipeCall(call)
+	pc.client.releaseCall(call)
 	return err
 }
 
@@ -451,7 +463,7 @@ func (pc *pipeConn) readLoop() {
 		if timed {
 			pc.waitingSince.Store(monoNow())
 		}
-		readErr := call.resp.Read(br)
+		readErr := readResponse(&call.resp, br)
 		if timed {
 			pc.waitingSince.Store(0)
 		}
@@ -502,47 +514,6 @@ func (pc *pipeConn) fail(err error) {
 	case pc.calls <- nil:
 	default:
 	}
-}
-
-const (
-	pipeCallPending int32 = iota
-	pipeCallDone
-	pipeCallAbandoned
-)
-
-type pipeCall struct {
-	resp  fasthttp.Response
-	done  chan struct{}
-	timer *time.Timer
-	state atomic.Int32
-	err   error
-}
-
-var pipeCallPool = sync.Pool{New: func() any {
-	return &pipeCall{done: make(chan struct{}, 1)}
-}}
-
-func acquirePipeCall() *pipeCall {
-	call := pipeCallPool.Get().(*pipeCall)
-	call.state.Store(pipeCallPending)
-	return call
-}
-
-func releasePipeCall(call *pipeCall) {
-	call.resp.Reset()
-	call.err = nil
-	pipeCallPool.Put(call)
-}
-
-// complete hands the result to the waiting caller, or recycles the call when
-// the caller already gave up on it.
-func (call *pipeCall) complete(err error) {
-	call.err = err
-	if call.state.CompareAndSwap(pipeCallPending, pipeCallDone) {
-		call.done <- struct{}{}
-		return
-	}
-	releasePipeCall(call)
 }
 
 // pipelineable reports whether a request can be pipelined. The server has

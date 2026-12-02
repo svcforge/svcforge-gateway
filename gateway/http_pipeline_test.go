@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -489,5 +491,55 @@ func TestPipelineClientRampsInflightLimitAfterBypass(t *testing.T) {
 	client.rampEvery = 0
 	if got := client.inflightLimit(until, until); got != client.maxInflight {
 		t.Errorf("limit with ramping off = %d, want %d", got, client.maxInflight)
+	}
+}
+
+func TestPipelineClientReusesBodyBuffersAcrossGC(t *testing.T) {
+	// Every proxied response used to get a freshly allocated body buffer:
+	// buffers went back to sync.Pools, which each GC empties, and 64 KiB
+	// responses allocated fast enough to run GC hundreds of times a second,
+	// so the pools were nearly always empty. Bodies must be read into
+	// buffers the client keeps, and copied into the caller's response, which
+	// keeps its own buffer.
+	const size = 64 << 10
+	body := make([]byte, size)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyRaw(body) }}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Shutdown() })
+	client := newPipelineClient(listener.Addr().String())
+	client.stallAfter = time.Hour
+	t.Cleanup(client.Close)
+
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+	req.SetRequestURI("http://" + listener.Addr().String() + "/bytes")
+	var resp fasthttp.Response // like a server's per-connection response
+	get := func() {
+		if err := client.Do(req, &resp, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Body()) != size {
+			t.Fatalf("body = %d bytes, want %d", len(resp.Body()), size)
+		}
+	}
+	for range 5 {
+		get()
+	}
+
+	const rounds = 20
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range rounds {
+		runtime.GC() // twice: sync.Pool keeps one GC's worth in its victim cache
+		runtime.GC()
+		get()
+	}
+	runtime.ReadMemStats(&after)
+	if perRequest := (after.TotalAlloc - before.TotalAlloc) / rounds; perRequest > 16<<10 {
+		t.Fatalf("allocated %d bytes per 64 KiB response after GC, want body buffers reused", perRequest)
 	}
 }
