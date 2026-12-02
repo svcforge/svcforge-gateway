@@ -7,11 +7,14 @@ output=${BENCH_OUTPUT:-/tmp/svcforge-gateway-$(basename "$0" .sh)-$(date +%Y%m%d
 gateways=${BENCH_GATEWAYS:-svcforge,nginx,envoy,traefik,apisix}
 path=${BENCH_PATH:-health}
 method=${BENCH_METHOD:-GET}
+# upstream: the protocol gateways use to the backend (http or https).
+upstream=${BENCH_UPSTREAM:-http}
 backend_cpuset=${BENCH_BACKEND_CPUSET:-8-9}
 backend_procs=${BENCH_BACKEND_GOMAXPROCS:-2}
 client_cpuset=${BENCH_CLIENT_CPUSET:-10-11}
 client_threads=${BENCH_CLIENT_THREADS:-2}
 [[ -n $gateways ]] || { echo "empty BENCH_GATEWAYS" >&2; exit 1; }
+[[ $upstream == http || $upstream == https ]] || { echo "BENCH_UPSTREAM must be http or https" >&2; exit 1; }
 IFS=, read -ra gateway_values <<< "$gateways"
 
 # bench_prepare MAX_CORES [ENVIRONMENT LINES]: validate settings for gateways
@@ -62,6 +65,7 @@ client_cpuset=$client_cpuset client_threads=$client_threads
 $extra
 EOF
 
+  make_certs
   start_probe
   start_backend
   start_client

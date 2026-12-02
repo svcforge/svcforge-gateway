@@ -8,11 +8,21 @@ http:
       rule: "PathPrefix(`/api/fault/`)"
       service: backend-fault
       entryPoints: [web]
+    https:
+      rule: "PathPrefix(`/api/https/`)"
+      service: backend-tls
+      entryPoints: [web]
     down:
       rule: "PathPrefix(`/api/down/`)"
       service: down
       entryPoints: [web]
   serversTransports:
+    # HTTPS on the same backend; the certificate is verified against the
+    # bench CA.
+    tls:
+      serverName: sfb-backend
+      rootCAs: [/etc/sfb-ca.pem]
+      maxIdleConnsPerHost: 2048
     fault:
       forwardingTimeouts:
         dialTimeout: 1s
@@ -28,6 +38,11 @@ http:
         serversTransport: fault
         servers:
           - url: "http://sfb-backend:9101"
+    backend-tls:
+      loadBalancer:
+        serversTransport: tls
+        servers:
+          - url: "https://sfb-backend:9443"
     # Nothing listens on 9199: the "upstream down" fault scenario.
     down:
       loadBalancer:

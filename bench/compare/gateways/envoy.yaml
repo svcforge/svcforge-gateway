@@ -20,6 +20,8 @@ static_resources:
                           route: { cluster: backend }
                         - match: { prefix: /api/fault/ }
                           route: { cluster: backend, timeout: 1s }
+                        - match: { prefix: /api/https/ }
+                          route: { cluster: backend_tls }
                         - match: { prefix: /api/down/ }
                           route: { cluster: down, timeout: 1s }
                 http_filters:
@@ -44,6 +46,34 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: sfb-backend, port_value: 9101 }
+    # HTTPS on the same backend; the certificate is verified against the
+    # bench CA and must name sfb-backend.
+    - name: backend_tls
+      type: STRICT_DNS
+      connect_timeout: 1s
+      circuit_breakers:
+        thresholds:
+          - max_connections: 100000
+            max_pending_requests: 100000
+            max_requests: 100000
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: sfb-backend
+          common_tls_context:
+            validation_context:
+              trusted_ca: { filename: /etc/sfb-ca.pem }
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: { exact: sfb-backend }
+      load_assignment:
+        cluster_name: backend_tls
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: sfb-backend, port_value: 9443 }
     # Nothing listens on 9199: the "upstream down" fault scenario.
     - name: down
       type: STRICT_DNS

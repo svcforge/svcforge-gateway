@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run every P1 scenario one after another (never concurrently, so they do
-# not disturb each other): payloads, faults, plugins, streams, then soak
+# not disturb each other): payloads, faults, upstream HTTPS, plugins,
+# streams, then soak
 # runs for each duration in BENCH_SOAKS (default "30m 2h"). Results go to
 # one directory per scenario under BENCH_OUTPUT.
 set -uo pipefail
@@ -25,6 +26,7 @@ run() {
 
 run payload bash "$here/payload.sh"
 run faults bash "$here/faults.sh"
+run https bash "$here/https.sh"
 run plugins bash "$here/plugins.sh"
 run streams bash "$here/stream.sh"
 for soak in $soaks; do

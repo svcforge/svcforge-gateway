@@ -46,11 +46,25 @@ create_container() {
 # render SOURCE WORKERS DEST: substitute __WORKERS__ in a config template.
 render() { sed "s/__WORKERS__/$2/g" "$1" > "$3"; }
 
+# The backend serves HTTP on 9101 and HTTPS on 9443 with a certificate for
+# sfb-backend from make_certs; gateways trust it through /etc/sfb-ca.pem.
 start_backend() {
   create_container "$backend" "$backend_cpuset" "$alpine_image" \
-    -e GOMAXPROCS="$backend_procs" -- /usr/local/bin/http-backend -addr 0.0.0.0:9101
+    -e GOMAXPROCS="$backend_procs" -- /usr/local/bin/http-backend -addr 0.0.0.0:9101 \
+    -tls-addr 0.0.0.0:9443 -cert /etc/sfb-cert.pem -key /etc/sfb-key.pem
   docker cp "$bindir/http-backend" "$backend:/usr/local/bin/http-backend" > /dev/null
+  docker cp "$workdir/tls/cert.pem" "$backend:/etc/sfb-cert.pem" > /dev/null
+  docker cp "$workdir/tls/key.pem" "$backend:/etc/sfb-key.pem" > /dev/null
   docker start "$backend" > /dev/null
+}
+
+# make_certs: a self-signed CA certificate for sfb-backend (ECDSA P-256)
+# in $workdir/tls, made with Go's generate_cert.go.
+make_certs() {
+  mkdir -p "$workdir/tls"
+  (cd "$workdir/tls" && go run "$(go env GOROOT)/src/crypto/tls/generate_cert.go" \
+    --host sfb-backend --ca --ecdsa-curve P256 --duration 72h 2> /dev/null) ||
+    { echo "generating the backend certificate failed" >&2; exit 1; }
 }
 
 start_client() {
@@ -82,7 +96,7 @@ cgroup_sh() {
 # core plugins. svcforge_extra (for example "-streams") is appended.
 svcforge_args() {
   local args=(-port 8080 -target "${svcforge_grpc_target:-127.0.0.1:1}" -http-target http://sfb-backend:9101
-    -down-target http://sfb-backend:9199 -pprof-addr 0.0.0.0:6060)
+    -down-target http://sfb-backend:9199 -https-target https://sfb-backend:9443 -pprof-addr 0.0.0.0:6060)
   case $1 in
     svcforge) ;;
     svcforge-core) args+=(-plugins core) ;;
@@ -107,7 +121,9 @@ start_gateway() {
       local args
       args=$(svcforge_args "$name")
       # shellcheck disable=SC2086 # args is a flag list
-      create_container "$container" "$cpus" "$(gateway_image "$name")" -e GOMAXPROCS="$cores" -- \
+      # Go reads extra trusted roots from SSL_CERT_FILE.
+      create_container "$container" "$cpus" "$(gateway_image "$name")" -e GOMAXPROCS="$cores" \
+        -e SSL_CERT_FILE=/etc/sfb-ca.pem -- \
         sh -c 'exec /usr/local/bin/svcforge-gateway "$@" > /dev/null' svcforge-gateway $args
       docker cp "$bindir/gateway" "$container:/usr/local/bin/svcforge-gateway" > /dev/null ;;
     nginx)
@@ -130,15 +146,19 @@ start_gateway() {
       docker cp "$here/gateways/apisix.yaml" "$container:/usr/local/apisix/conf/apisix.yaml" > /dev/null ;;
     *) echo "unknown gateway: $name" >&2; return 1 ;;
   esac
+  docker cp "$workdir/tls/cert.pem" "$container:/etc/sfb-ca.pem" > /dev/null
   docker start "$container" > /dev/null
 }
 
 # target_url NAME [ROUTE]: the URL the client loads for a gateway, or the
 # backend itself for the "direct" baseline. ROUTE is the path after /api/,
-# by default http/$path.
+# by default $upstream/$path (http/... or https/...); the direct baseline
+# for an https/ route uses the backend's HTTPS port.
 target_url() {
-  local route=${2:-http/$path}
-  if [[ $1 == direct ]]; then
+  local route=${2:-$upstream/$path}
+  if [[ $1 == direct && $route == https/* ]]; then
+    echo "https://$backend:9443/api/$route"
+  elif [[ $1 == direct ]]; then
     echo "http://$backend:9101/api/$route"
   else
     echo "http://sfb-gw-$1:8080/api/$route"
@@ -148,7 +168,8 @@ target_url() {
 wait_ready() {
   local url=$1 container=$2
   for _ in {1..150}; do
-    if docker exec "$client" curl -fsS -o /dev/null -H 'X-API-Key: bench-key' "$url" 2>/dev/null; then return 0; fi
+    # -k: the direct HTTPS baseline uses the self-signed backend certificate.
+    if docker exec "$client" curl -kfsS -o /dev/null -H 'X-API-Key: bench-key' "$url" 2>/dev/null; then return 0; fi
     sleep 0.2
   done
   echo "not ready: $url" >&2

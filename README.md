@@ -204,12 +204,17 @@ and gateway configurations:
 | --- | --- | --- |
 | `payload.sh` | all | 64 KiB, 256 KiB and 1 MiB GET responses and POST bodies (`BENCH_SIZES`) at 64 connections: RPS, MiB/s, latency, CPU, memory |
 | `faults.sh` | all | upstream slower than the 1s timeout, connection dropped, body truncated, upstream down, recovery afterwards, slow requests sharing a route with fast ones, and 1024 connections against a 50ms upstream (backpressure) |
+| `https.sh` | all | 15-byte responses at 64, 256 and 1024 connections and 64 KiB responses at 64, each with a plain HTTP and an HTTPS upstream: the cost of upstream TLS |
 | `plugins.sh` | svcforge | 0, 5, 10, 20 and 50 pass-through plugins (`BENCH_PLUGIN_COUNTS`) and the five core plugins: throughput, latency, allocations |
 | `stream.sh` | svcforge | WebSocket echo over a bidirectional gRPC stream (1 to 1024 connections) and server streams as SSE (1 to 256 clients) |
 | `soak.sh` | all | steady load for `BENCH_SOAK` (default `30m`; use `2h` or `24h`): throughput and latency drift, memory slope, open files, processes and threads, and svcforge goroutines and heap |
 
 Every gateway proxies `/api/fault/` with a 1-second upstream timeout and
-`/api/down/` to a port nothing listens on. nginx and APISIX keep request
+`/api/down/` to a port nothing listens on, and `/api/https/` to the backend
+over TLS (`BENCH_UPSTREAM=https` points `run.sh` there). Each gateway
+verifies the backend's certificate, issued for `sfb-backend` by a CA the
+scripts generate, and keeps upstream connections open; svcforge trusts the
+CA through `SSL_CERT_FILE`. nginx and APISIX keep request
 and response bodies up to 1 MiB in memory instead of temporary files.
 Streaming is measured on svcforge only because the other gateways do not
 bridge WebSocket or SSE to gRPC. Client-side TLS is not measured: the

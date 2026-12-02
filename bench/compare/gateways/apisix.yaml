@@ -16,6 +16,21 @@ upstreams:
       size: 1024
       idle_timeout: 60
       requests: 1000000
+  # HTTPS on the same backend. The certificate is verified for sfb-backend
+  # (the SNI comes from upstream_host) against the bench CA by
+  # proxy_ssl_verify and ssl_trusted_certificate in config.yaml; the
+  # upstream tls block is only for client certificates.
+  - id: 4
+    type: roundrobin
+    scheme: https
+    nodes:
+      "sfb-backend:9443": 1
+    pass_host: rewrite
+    upstream_host: sfb-backend
+    keepalive_pool:
+      size: 1024
+      idle_timeout: 60
+      requests: 1000000
   # Nothing listens on 9199: the "upstream down" fault scenario.
   - id: 3
     type: roundrobin
@@ -32,4 +47,7 @@ routes:
   - id: 3
     uri: /api/down/*
     upstream_id: 3
+  - id: 4
+    uri: /api/https/*
+    upstream_id: 4
 #END

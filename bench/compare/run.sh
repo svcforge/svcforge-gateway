@@ -34,7 +34,7 @@ IFS=, read -ra connection_values <<< "$connections"
 max_cores=$sweep_cores
 for c in "${core_values[@]}"; do if ((c > max_cores)); then max_cores=$c; fi; done
 
-bench_prepare "$max_cores" "method=$method path=/api/http/$path body_bytes=$body_bytes
+bench_prepare "$max_cores" "method=$method path=/api/$upstream/$path body_bytes=$body_bytes
 connections=$connections cores=$cores_list sweep_cores=$sweep_cores sweep_connections=$sweep_connections
 warmup=$warmup duration=$duration runs=$runs"
 
