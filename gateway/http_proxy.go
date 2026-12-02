@@ -34,12 +34,20 @@ type httpProxy struct {
 	pipelines []*pipelineClient
 }
 
-// pooledConnWaitTimeout bounds how long a request waits for a pooled upstream
-// connection once fasthttp's per-host limit (512) is reached. A route timeout
-// shorter than this ends the wait first and answers 504. Without a wait,
-// fasthttp fails the request at once with ErrNoFreeConns, which surfaced as
-// 503s at 1024 client connections.
-const pooledConnWaitTimeout = 30 * time.Second
+const (
+	// pooledMaxConnsPerHost caps keep-alive pool connections per upstream
+	// host. A slow upstream sends every request to the pool, so this caps
+	// concurrency to it: at fasthttp's default of 512, 1024 clients against
+	// a 50ms upstream got half the throughput of gateways that forward all
+	// of them at once.
+	pooledMaxConnsPerHost = 1024
+	// pooledConnWaitTimeout bounds how long a request waits for a pooled
+	// upstream connection once pooledMaxConnsPerHost is reached. A route
+	// timeout shorter than this ends the wait first and answers 504. Without
+	// a wait, fasthttp fails the request at once with ErrNoFreeConns, which
+	// surfaced as 503s at 1024 client connections.
+	pooledConnWaitTimeout = 30 * time.Second
+)
 
 // errTruncatedBody reports an upstream response whose body ended before its
 // Content-Length.
@@ -65,6 +73,7 @@ func newHTTPProxy() *httpProxy {
 	return &httpProxy{client: &fasthttp.Client{
 		NoDefaultUserAgentHeader: true,
 		DisablePathNormalizing:   true,
+		MaxConnsPerHost:          pooledMaxConnsPerHost,
 		MaxConnWaitTimeout:       pooledConnWaitTimeout,
 	}}
 }

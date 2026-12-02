@@ -17,6 +17,7 @@ import (
 	"github.com/svcforge/service-forge/core/app"
 	"github.com/svcforge/service-forge/core/config"
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 func TestHTTPSRoutePipelinesOverHTTP1TLS(t *testing.T) {
@@ -471,6 +472,49 @@ func TestHTTPRouteKeepsBodylessResponsesWithContentLength(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != tc.want {
 			t.Fatalf("%s %s = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+}
+
+func TestHTTPRoutePoolOpensUpTo1024ConnectionsPerHost(t *testing.T) {
+	// A slow upstream sends every request to the keep-alive pool, so its
+	// per-host limit caps concurrency: at fasthttp's default of 512,
+	// 1024 clients against a 50ms upstream reached only half the
+	// throughput of gateways that forward all of them at once.
+	arrived := new(atomic.Int32)
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrived.Add(1)
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	})
+	upstream := httptest.NewServer(handler)
+	// Pooled connections dial an in-memory listener: a burst of 1024 TCP
+	// dials overflows the loopback listen backlog (128 on macOS) and
+	// trickles in on SYN retries, slower than the requests time out.
+	pooled := fasthttputil.NewInmemoryListener()
+	go func() { _ = http.Serve(pooled, handler) }()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		_ = pooled.Close()
+		upstream.Close()
+	})
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/items", Target: upstream.URL})
+	limitPipeline(gw, 0)
+	gw.httpProxy.client.Dial = func(string) (net.Conn, error) { return pooled.Dial() }
+
+	const maxPooled = 1024
+	const requests = maxPooled + 1 + 50 // one pipelined, 50 waiting for a connection
+	statuses := getStatuses(t, gw, "/items", requests)
+	waitArrived(t, arrived, maxPooled+1)
+	close(release)
+	for range requests {
+		if status := <-statuses; status != http.StatusOK {
+			t.Fatalf("status = %d, want 200", status)
 		}
 	}
 }

@@ -54,7 +54,7 @@ connections, and concurrent requests are written and read in batches, which
 cuts per-request socket system calls. Requests that wait for a
 `100 Continue` response, and overflow beyond 64 in-flight requests per
 connection, use a regular keep-alive connection pool. The pool opens at
-most 512 connections per upstream host; further requests wait for a free
+most 1024 connections per upstream host; further requests wait for a free
 connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
 A request timeout closes its connection. A response whose body ends before
 its `Content-Length` (for example because the upstream reset the
