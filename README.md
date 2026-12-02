@@ -86,6 +86,29 @@ route:
   `Content-Length`, since it cannot read chunked encoding.
 - Trailers on a streamed chunked body are not forwarded.
 
+Large request bodies are streamed too. A body over 256 KiB, or chunked,
+sent to an HTTP route is forwarded as it arrives, on a per-route pool of
+its own, so slow uploads cannot take the connections other requests
+need. Every other body, including all bodies for gRPC routes, plugins
+and your own handlers, is read whole first, as before. For a streamed
+upload:
+
+- Each read from the client and write to the upstream must make
+  progress within 60 seconds; the route `timeout` starts once the body is
+  sent and covers the response headers.
+- A body over the gateway's body limit (Fiber's `BodyLimit`, 4 MiB by
+  default) answers 413, one the client stops sending 408, and one cut
+  short or malformed 400; each closes the connection.
+- An upstream that answers without reading the body, such as with 401
+  or 413, has its response forwarded.
+- A request whose body was streamed is never resent.
+- The gateway reads and discards a body the handler did not read (5
+  seconds per read, 30 seconds in all) before taking the next request
+  on the connection, or closes the connection.
+
+The gateway keeps `multipart/form-data` bodies as sent; handlers that
+need the form still get it from `c.MultipartForm()`.
+
 When a pipelined connection fails, every request on it that is still
 waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS
 requests, and requests that were never written, are resent once on a new
@@ -122,7 +145,7 @@ headers, upstream status codes and response bodies are passed through. Global
 and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
 
 This first HTTP step handles ordinary finite HTTP requests. HTTP routes do not
-yet support WebSocket upgrades, streaming request bodies, service discovery, retry,
+yet support WebSocket upgrades, service discovery, retry,
 circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.
 
 ## Performance benchmarks
