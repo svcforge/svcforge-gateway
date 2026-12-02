@@ -538,5 +538,6 @@ func pipelineable(req *fasthttp.Request) bool {
 // idempotently; a GET with a body is treated as unsafe for the same reason.
 func idempotentRequest(req *fasthttp.Request) bool {
 	h := &req.Header
-	return (h.IsGet() || h.IsHead() || h.IsOptions()) && len(req.Body()) == 0
+	// Body would read a streamed body whole; one is never resent anyway.
+	return !req.IsBodyStream() && (h.IsGet() || h.IsHead() || h.IsOptions()) && len(req.Body()) == 0
 }

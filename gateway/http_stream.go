@@ -100,22 +100,31 @@ type streamResult struct {
 	length int
 }
 
-// Do sends req and reads the response headers into resp before deadline (no
-// limit when zero), then reads the body or prepares to stream it. A request
-// whose reused connection turns out closed is resent once on a new
-// connection when it is idempotent.
-func (s *streamClient) Do(req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time) (streamResult, error) {
+// Do sends req and reads the response headers into resp within timeout (no
+// limit when zero), then reads the body or prepares to stream it. For a
+// streamed request body, timeout starts once the body is sent; until then
+// each read from the client and write to the upstream must progress within
+// idleTimeout. A request whose reused connection turns out closed is resent
+// once on a new connection when it is idempotent.
+func (s *streamClient) Do(req *fasthttp.Request, resp *fasthttp.Response, timeout time.Duration) (streamResult, error) {
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	// Decided before sending: writing a streamed body consumes it, after
+	// which the request would look bodiless.
+	retryable := idempotentRequest(req)
 	for attempt := 0; ; attempt++ {
 		sc, err := s.acquire(deadline, attempt > 0)
 		if err != nil {
 			return streamResult{}, err
 		}
-		result, err := s.roundTrip(sc, req, resp, deadline)
+		result, err := s.roundTrip(sc, req, resp, timeout, deadline)
 		if err == nil {
 			return result, nil
 		}
 		var stale *staleConnError
-		if attempt == 0 && errors.As(err, &stale) && idempotentRequest(req) {
+		if attempt == 0 && errors.As(err, &stale) && retryable {
 			continue
 		}
 		if stale != nil {
@@ -131,7 +140,12 @@ type staleConnError struct{ cause error }
 
 func (e *staleConnError) Error() string { return e.cause.Error() }
 
-func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fasthttp.Response, deadline time.Time) (streamResult, error) {
+// streamEarlyResponseWait is how long to look for a response when sending a
+// request body failed: an upstream may answer (401, 413) and close without
+// reading the body.
+const streamEarlyResponseWait = time.Second
+
+func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fasthttp.Response, timeout time.Duration, deadline time.Time) (streamResult, error) {
 	fail := func(err error, beforeResponse bool) (streamResult, error) {
 		s.release(sc, false)
 		if isTimeout(err) {
@@ -142,22 +156,42 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 		}
 		return streamResult{}, err
 	}
+	upload, _ := req.BodyStream().(*requestBody)
 	headerDeadline := deadline
-	if headerDeadline.IsZero() {
+	if upload != nil {
+		upload.upstream = sc.conn
+		_ = sc.conn.SetWriteDeadline(time.Now().Add(s.idleTimeout))
+	} else if headerDeadline.IsZero() {
 		_ = sc.conn.SetWriteDeadline(time.Now().Add(s.idleTimeout))
 	} else {
 		_ = sc.conn.SetWriteDeadline(headerDeadline)
 	}
-	if err := req.Write(sc.bw); err != nil {
-		return fail(err, true)
+	err := req.Write(sc.bw)
+	if err == nil {
+		err = sc.bw.Flush()
 	}
-	if err := sc.bw.Flush(); err != nil {
-		return fail(err, true)
+	if upload != nil {
+		upload.upstream = nil // sc is released, maybe reused, after this
 	}
-	_ = sc.conn.SetReadDeadline(headerDeadline)
 	resp.Reset()
-	if interim, err := readFinalHeader(&resp.Header, sc.br); err != nil {
-		return fail(err, !interim && sc.br.Buffered() == 0)
+	if err != nil {
+		if upload == nil || upload.err != nil {
+			return fail(err, true)
+		}
+		// The upstream stopped taking the body; it may have answered.
+		_ = sc.conn.SetReadDeadline(time.Now().Add(streamEarlyResponseWait))
+		if _, herr := readFinalHeader(&resp.Header, sc.br); herr != nil {
+			return fail(err, false)
+		}
+		resp.Header.SetConnectionClose() // the request was not fully sent
+	} else {
+		if upload != nil && timeout > 0 {
+			headerDeadline = time.Now().Add(timeout)
+		}
+		_ = sc.conn.SetReadDeadline(headerDeadline)
+		if interim, err := readFinalHeader(&resp.Header, sc.br); err != nil {
+			return fail(err, !interim && sc.br.Buffered() == 0)
+		}
 	}
 	if req.Header.IsHead() || !bodyAllowedForStatus(resp.StatusCode()) {
 		resp.SkipBody = true

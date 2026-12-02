@@ -63,7 +63,7 @@ func TestStreamClientReadsResponsesWithoutDesync(t *testing.T) {
 				req.Header.SetMethod(method)
 				req.SetRequestURI("http://" + addr + "/")
 				resp := &fasthttp.Response{}
-				result, err := s.Do(req, resp, time.Now().Add(time.Second))
+				result, err := s.Do(req, resp, time.Second)
 				if err != nil || result.body != nil {
 					t.Fatalf("%s: streamed=%v err=%v", method, result.body != nil, err)
 				}
@@ -86,7 +86,7 @@ func TestStreamClientRejectsUnaskedSwitchingProtocols(t *testing.T) {
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 	req.SetRequestURI("http://" + addr + "/")
-	if _, err := s.Do(req, &fasthttp.Response{}, time.Now().Add(time.Second)); !errors.Is(err, errUnexpectedSwitch) {
+	if _, err := s.Do(req, &fasthttp.Response{}, time.Second); !errors.Is(err, errUnexpectedSwitch) {
 		t.Fatalf("Do = %v, want errUnexpectedSwitch", err)
 	}
 	if s.open != 0 {

@@ -42,6 +42,9 @@ type Gateway struct {
 	globalJWT           bool
 	staticRoutes        []fiber.Route
 	hasStaticMiddleware bool
+	// bodyEndpoints indexes routes by method in routing order, to tell
+	// which requests an HTTP route will stream; see serveRequestBody.
+	bodyEndpoints map[string][]bodyEndpoint
 }
 
 func New(routes ...RouteFunc) *Gateway {
@@ -62,7 +65,11 @@ func (g *Gateway) Init(ctx context.Context, runtime module.Runtime) error {
 		// multipart uploads without their body. c.MultipartForm still
 		// parses on demand.
 		DisablePreParseMultipartForm: true,
+		// HTTP routes forward large request bodies as they arrive;
+		// serveRequestBody reads every other body whole, as before.
+		StreamRequestBody: true,
 	})
+	g.app.Server().Handler = g.serveRequestBody(g.app.Server().Handler)
 	g.app.Use(requestid.New())
 	// Routes registered before the global plugin chain (health, plugin
 	// endpoints such as /metrics) are exempt from it.
@@ -91,6 +98,7 @@ func (g *Gateway) Init(ctx context.Context, runtime module.Runtime) error {
 	if err := g.mountDynamicRoutes(runtime, cfg.Gateway.DynamicRoutes); err != nil {
 		return errors.Join(err, g.closeProxyConnections())
 	}
+	g.indexBodyEndpoints()
 	runtime.Set("gateway", g)
 	runtime.Set("fiber", g.app)
 	return nil

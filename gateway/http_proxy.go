@@ -25,7 +25,11 @@ type httpRoute struct {
 	cfg      config.GatewayRouteConfig
 	target   *url.URL
 	pipeline *pipelineClient
-	stream   *streamClient
+	// stream carries requests in streaming mode (large responses), and
+	// uploads requests with streamed bodies, which can hold a connection
+	// for as long as the client takes to send.
+	stream  *streamClient
+	uploads *streamClient
 	// uriPrefix is scheme://host/basePath, precomputed for the hot path.
 	uriPrefix string
 }
@@ -131,6 +135,7 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 	// The stream client dials through the pipeline client, so both share
 	// its TLS configuration.
 	route.stream = newStreamClient(route.pipeline.dialUnlocked)
+	route.uploads = newStreamClient(route.pipeline.dialUnlocked)
 	route.uriPrefix = target.Scheme + "://" + target.Host + strings.TrimSuffix(target.EscapedPath(), "/")
 	return route, nil
 }
@@ -145,12 +150,14 @@ func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRout
 		return err
 	}
 	proxy.pipelines = append(proxy.pipelines, route.pipeline)
-	proxy.streams = append(proxy.streams, route.stream)
+	proxy.streams = append(proxy.streams, route.stream, route.uploads)
 	g.registerPluginSkip(route.cfg)
 	handlers, err := g.buildRoutePlugins(cfg, route.cfg)
 	if err != nil {
 		return err
 	}
+	// httpRouteEntry first: it marks the route as streaming request bodies.
+	handlers = append([]fiber.Handler{httpRouteEntry}, handlers...)
 	handlers = append(handlers, g.Handle(func(_ context.Context, c *fiber.Ctx) (any, error) {
 		return proxy.Invoke(c, route)
 	}))
@@ -200,8 +207,15 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 	// pipelined. The pipeline writes straight into the client response,
 	// avoiding a second header copy; it only touches it on success.
 	requestID := strings.Clone(c.GetRespHeader(fiber.HeaderXRequestID))
+	if upload := requestBodyOf(c); upload != nil {
+		// A large or chunked body: forward it as it arrives, on a
+		// connection of its own.
+		upload.idle = route.uploads.idleTimeout
+		req.SetBodyStream(upload, c.Request().Header.ContentLength())
+		return p.invokeStream(c, route, route.uploads, req, resp, requestID)
+	}
 	if pipelineable(req) && route.stream.active(monoNow()) {
-		return p.invokeStream(c, route, req, resp, requestID)
+		return p.invokeStream(c, route, route.stream, req, resp, requestID)
 	}
 	err := errPipelineSaturated
 	if pipelineable(req) {
@@ -242,14 +256,10 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 // invokeStream forwards a request on a route in streaming mode. A large
 // response body streams to the client after the handler returns; a small
 // one is forwarded like a pooled response.
-func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, req *fasthttp.Request, resp *fasthttp.Response, requestID string) (any, error) {
-	var deadline time.Time
-	if route.cfg.Timeout > 0 {
-		deadline = time.Now().Add(route.cfg.Timeout)
-	}
-	result, err := route.stream.Do(req, resp, deadline)
+func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamClient, req *fasthttp.Request, resp *fasthttp.Response, requestID string) (any, error) {
+	result, err := client.Do(req, resp, route.cfg.Timeout)
 	if err != nil {
-		return nil, upstreamError(err)
+		return nil, uploadError(c, err)
 	}
 	stripResponseHopHeaders(&resp.Header)
 	resp.Header.CopyTo(&c.Response().Header)
@@ -276,6 +286,31 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, req *fasthttp.R
 		c.Set(fiber.HeaderXRequestID, requestID)
 	}
 	return handledResponse{}, nil
+}
+
+// uploadError maps a failed request whose body was streamed: an upload over
+// the body limit answers 413, one the client stopped sending 408 (400 when
+// malformed), both closing the connection. Other failures are upstream
+// errors.
+func uploadError(c *fiber.Ctx, err error) error {
+	upload := requestBodyOf(c)
+	if upload == nil || upload.err == nil {
+		return upstreamError(err)
+	}
+	c.Context().SetConnectionClose()
+	switch {
+	case errors.Is(upload.err, errRequestBodyTooLarge):
+		return withHTTPStatus(sferrors.New(sferrors.CodeInvalidArgument, "request body too large"), fiber.StatusRequestEntityTooLarge)
+	case isTimeout(err):
+		return withHTTPStatus(sferrors.New(sferrors.CodeDeadlineExceeded, "request body not received in time"), fiber.StatusRequestTimeout)
+	default:
+		return sferrors.New(sferrors.CodeInvalidArgument, "invalid request body").WithCause(err)
+	}
+}
+
+func withHTTPStatus(err *sferrors.AppError, status int) *sferrors.AppError {
+	err.HTTPStatus = status
+	return err
 }
 
 // upstreamError maps a failed upstream request to 504 for a timeout and 503
