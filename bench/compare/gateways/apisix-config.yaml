@@ -1,0 +1,27 @@
+# Standalone data plane: routes come from apisix.yaml, no etcd or admin API.
+# Rendered by bench/compare/run.sh: __WORKERS__ is the core count.
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+apisix:
+  node_listen: 8080
+  enable_admin: false
+  ssl:
+    # Trust the bench CA for HTTPS upstreams (proxy_ssl_verify below).
+    ssl_trusted_certificate: /etc/sfb-ca.pem
+nginx_config:
+  worker_processes: __WORKERS__
+  worker_rlimit_nofile: 65536
+  error_log_level: warn
+  event:
+    worker_connections: 16384
+  http:
+    enable_access_log: false
+  # nginx closes client connections after 1000 requests by default, and
+  # bodies up to 1 MiB stay in memory, as configured for nginx.
+  http_configuration_snippet: |
+    keepalive_requests 1000000;
+    client_body_buffer_size 2m;
+    proxy_max_temp_file_size 0;
+    proxy_ssl_verify on;

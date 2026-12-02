@@ -49,12 +49,65 @@ Use `method: "*"` to forward every HTTP method on the route. If omitted,
 an HTTP route defaults to GET.
 
 The gateway talks HTTP/1.1 to every upstream, over TLS for `https://`
-targets, and pipelines requests: each route shares two upstream
+targets, and pipelines requests: each route shares four upstream
 connections, and concurrent requests are written and read in batches, which
 cuts per-request socket system calls. Requests that wait for a
 `100 Continue` response, and overflow beyond 64 in-flight requests per
-connection, use a regular keep-alive connection pool. A request timeout
-closes its connection. The client-to-gateway protocol is unaffected.
+connection, use a regular keep-alive connection pool. The pool opens at
+most 1024 connections per upstream host; further requests wait for a free
+connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
+A request timeout closes its connection. When opening an upstream connection
+fails, for example because the upstream is down, requests on that route that
+need a new connection fail at once with 503 for the next 100 ms; then one
+request tries to connect again. A response whose body ends before
+its `Content-Length` (for example because the upstream reset the
+connection) is treated as a failed request, never forwarded as a success.
+The client-to-gateway protocol is unaffected.
+
+Large responses are streamed. Once a route returns a body larger than
+256 KiB, its requests for the next 10 seconds use a separate keep-alive
+pool (at most 1024 connections, one request per connection), and bodies
+larger than 256 KiB, or of unknown length that grow past it, are passed to
+the client as they arrive instead of being held in memory. On such a
+route:
+
+- The route `timeout` covers sending the request and receiving the
+  response headers, plus the first 256 KiB of a body of unknown length.
+  After that, each read from the upstream and each write to the client
+  must make progress within 60 seconds (like nginx's
+  `proxy_read_timeout` and `send_timeout`).
+- Smaller bodies are read whole as before, and one cut short answers 503.
+  A streamed body cut short, by the upstream closing or resetting the
+  connection or by a timeout, closes the client connection: the status and
+  headers are already sent, and nginx, Envoy, Traefik and APISIX do the
+  same. Clients should check that a body matches its `Content-Length`, or
+  ended with the last chunk.
+- An HTTP/1.0 client receives a body of unknown length whole, with a
+  `Content-Length`, since it cannot read chunked encoding.
+- Trailers on a streamed chunked body are not forwarded.
+
+Large request bodies are streamed too. A body over 256 KiB, or chunked,
+sent to an HTTP route is forwarded as it arrives, on a per-route pool of
+its own, so slow uploads cannot take the connections other requests
+need. Every other body, including all bodies for gRPC routes, plugins
+and your own handlers, is read whole first, as before. For a streamed
+upload:
+
+- Each read from the client and write to the upstream must make
+  progress within 60 seconds; the route `timeout` starts once the body is
+  sent and covers the response headers.
+- A body over the gateway's body limit (Fiber's `BodyLimit`, 4 MiB by
+  default) answers 413, one the client stops sending 408, and one cut
+  short or malformed 400; each closes the connection.
+- An upstream that answers without reading the body, such as with 401
+  or 413, has its response forwarded.
+- A request whose body was streamed is never resent.
+- The gateway reads and discards a body the handler did not read (5
+  seconds per read, 30 seconds in all) before taking the next request
+  on the connection, or closes the connection.
+
+The gateway keeps `multipart/form-data` bodies as sent; handlers that
+need the form still get it from `c.MultipartForm()`.
 
 When a pipelined connection fails, every request on it that is still
 waiting for a response fails with it. Bodyless GET, HEAD and OPTIONS
@@ -65,12 +118,20 @@ them: the client receives 503, or 504 after a timeout, and should retry
 only if the operation is idempotent, for example by sending an idempotency
 key.
 
-Pipelining has two requirements. The upstream, and anything between it and
-the gateway, must handle HTTP/1.1 pipelined requests correctly; common
-servers such as Go `net/http`, fasthttp and nginx do. And because responses
-on a connection return in order, a slow response delays the responses
-queued behind it, so give HTTP routes a `timeout` and avoid routing slow or
-long-polling endpoints through the gateway. The
+The upstream, and anything between it and the gateway, must handle HTTP/1.1
+pipelined requests correctly; common servers such as Go `net/http`,
+fasthttp and nginx do. Upstreams answer the requests on one connection in
+order, so a slow response would delay every request queued behind it. The
+gateway watches for this: when a pipelined connection has waited more than
+20 ms for a response, the route stops pipelining for 5 seconds and sends
+every request through the keep-alive pool, where each request has its own
+connection. Pipelining then resumes with one in-flight request per
+connection, doubling every 100 ms up to 64, so at most a few requests can
+queue behind the next slow response before it is noticed. Requests already
+queued behind a slow response still wait for it. An upstream that usually
+takes longer than 20 ms per response (a remote network, a database behind
+it) keeps its route on the pool, with one connection per concurrent
+request. Give HTTP routes a `timeout`. The
 [December 2026 results](bench/results-2026-12-01.md) show the throughput for
 GET and POST requests. HTTP/2 upstreams (h2c and ALPN `h2`) were measured
 during development and removed because they were slower than pipelined
@@ -84,7 +145,7 @@ headers, upstream status codes and response bodies are passed through. Global
 and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
 
 This first HTTP step handles ordinary finite HTTP requests. HTTP routes do not
-yet support WebSocket upgrades, streaming responses, service discovery, retry,
+yet support WebSocket upgrades, service discovery, retry,
 circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.
 
 ## Performance benchmarks
@@ -138,3 +199,75 @@ For CPU profiling, the benchmark gateway accepts `-pprof-addr
 `curl -o cpu.pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'`
 and inspect it with `go tool pprof -top cpu.pprof`. Bind this diagnostic
 endpoint only to loopback.
+
+### Gateway comparison
+
+`bash bench/compare/run.sh` compares svcforge with nginx, Envoy, Traefik
+and APISIX (pinned image versions in `bench/compare/lib.sh`), plus the
+backend without a gateway. Every process runs in Docker on one bridge
+network, so each gateway pays the same virtual-network cost. The gateway is
+pinned to CPUs `0..N-1` and runs N workers (`GOMAXPROCS`,
+`worker_processes` or `--concurrency`), the backend and `wrk` get their own
+CPUs, and access logs and plugins are off. Connections stay open for the
+whole run on every gateway (nginx and APISIX would otherwise close them
+after 1000 requests). All gateways run at once and sit idle except the one
+under load; each run measures them in a rotated order, so warming of the
+host does not favour one gateway. It measures:
+
+- concurrency scaling at 1, 16, 64, 128, 256, 512 and 1024 connections on
+  4 gateway cores (`BENCH_CONNECTIONS`, `BENCH_SWEEP_CORES`);
+- CPU scaling on 1, 2, 4 and 8 cores at 256 connections (`BENCH_CORES`,
+  `BENCH_SWEEP_CONNECTIONS`), with RPS per allotted core;
+- P50, P95, P99 and P99.9 latency (`bench/compare/latency.lua`);
+- CPU time each container used, from its cgroup, giving RPS per core
+  actually used and showing when the client or backend, not the gateway,
+  was the bottleneck;
+- svcforge allocations and bytes per request, from Go memstats of the
+  running gateway.
+
+Results go to `report.md`, `summary.csv` and `raw/` in a timestamped `/tmp`
+directory. `BENCH_GATEWAYS`, `BENCH_DURATION`, `BENCH_RUNS`, `BENCH_PATH`
+(for example `bytes/1024`) and `BENCH_METHOD=POST` narrow or change the
+matrix. The 8-core step needs about 12 CPUs in the Docker VM for the
+gateway, backend and client together; with fewer, lower `BENCH_CORES` or
+move `BENCH_BACKEND_CPUSET` and `BENCH_CLIENT_CPUSET`. The report marks
+points where the client or backend used more than 90% of its CPUs. `wrk`
+waits for each response before sending the next request, so its
+percentiles understate queueing delay; compare them across gateways rather
+than reading them as absolute service levels. See the
+[December 2026 comparison](bench/compare/results-2026-12-02.md) for
+results, including 503s from svcforge at 1024 connections that the pool
+wait fixed.
+
+`bash bench/alloc.sh` reports B/op and allocs/op from Go benchmarks of the
+HTTP proxy path (GET and POST, 15 B to 10 KiB) and of the gRPC proxy with
+each plugin chain.
+
+### Scenario benchmarks
+
+The other scripts in `bench/compare` share the same containers, CPU layout
+and gateway configurations:
+
+| Script | Gateways | Measures |
+| --- | --- | --- |
+| `payload.sh` | all | 64 KiB, 256 KiB and 1 MiB GET responses and POST bodies (`BENCH_SIZES`) at 64 connections: RPS, MiB/s, latency, CPU, memory |
+| `faults.sh` | all | upstream slower than the 1s timeout, connection dropped, body truncated, upstream down, recovery afterwards, slow requests sharing a route with fast ones, and 1024 connections against a 50ms upstream (backpressure) |
+| `https.sh` | all | 15-byte responses at 64, 256 and 1024 connections and 64 KiB responses at 64, each with a plain HTTP and an HTTPS upstream: the cost of upstream TLS |
+| `plugins.sh` | svcforge | 0, 5, 10, 20 and 50 pass-through plugins (`BENCH_PLUGIN_COUNTS`) and the five core plugins: throughput, latency, allocations |
+| `stream.sh` | svcforge | WebSocket echo over a bidirectional gRPC stream (1 to 1024 connections) and server streams as SSE (1 to 256 clients) |
+| `soak.sh` | all | steady load for `BENCH_SOAK` (default `30m`; use `2h` or `24h`): throughput and latency drift, memory slope, open files, processes and threads, and svcforge goroutines and heap |
+
+Every gateway proxies `/api/fault/` with a 1-second upstream timeout and
+`/api/down/` to a port nothing listens on, and `/api/https/` to the backend
+over TLS (`BENCH_UPSTREAM=https` points `run.sh` there). Each gateway
+verifies the backend's certificate, issued for `sfb-backend` by a CA the
+scripts generate, and keeps upstream connections open; svcforge trusts the
+CA through `SSL_CERT_FILE`. nginx and APISIX keep request
+and response bodies up to 1 MiB in memory instead of temporary files.
+Streaming is measured on svcforge only because the other gateways do not
+bridge WebSocket or SSE to gRPC. Client-side TLS is not measured: the
+gateway listens for plain HTTP/1.1 only. `bash bench/compare/p1.sh` runs
+every scenario in turn (`BENCH_SOAKS` lists the soak durations, default
+`30m 2h`). See the
+[December 2026 P1 results](bench/compare/results-p1-2026-12-02.md),
+which do not yet include soak runs.

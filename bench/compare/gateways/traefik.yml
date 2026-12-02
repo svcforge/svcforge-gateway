@@ -1,0 +1,16 @@
+# Worker threads come from GOMAXPROCS in bench/compare/run.sh.
+entryPoints:
+  web:
+    address: ":8080"
+providers:
+  file:
+    filename: /traefik-dynamic.yml
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+log:
+  level: ERROR
+serversTransport:
+  # The default of 200 idle upstream connections would make Traefik dial
+  # new connections from the 256-connection step on.
+  maxIdleConnsPerHost: 2048
