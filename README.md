@@ -5,6 +5,25 @@ The core `service-forge` module does not import this module. Applications may
 compose the gateway with Service Forge's `app` runtime or run a gateway process
 separately from their gRPC services.
 
+## Quickstart
+
+If you have access to the gateway checkout, start the local example:
+
+```bash
+go run ./basic-service
+```
+
+In a second terminal:
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/v1/ping
+```
+
+The example binds to loopback and uses in-memory adapters; it is not
+a production deployment. See [Contributing](CONTRIBUTING.md) for tests
+and the [open-source release checklist](docs/open-source-release.md)
+for publication steps.
+
 ## Local development
 
 If you work on the gateway and a sibling `service-forge` checkout together,
@@ -28,10 +47,11 @@ import "github.com/svcforge/svcforge-gateway/gateway"
 // Add gateway.New() to app.WithModules(...).
 ```
 
-The gateway currently uses Service Forge configuration, lifecycle, error and
-registry packages. The GitHub repository is private; users with access can
-fetch it by setting `GOPRIVATE=github.com/svcforge/*` and configuring Git
-credentials for GitHub.
+The gateway uses configuration, lifecycle, error and registry packages
+from the public [Service Forge](https://github.com/svcforge/service-forge)
+module. Its version is pinned in `go.mod`; a sibling checkout is optional.
+While the gateway repository itself is private, access to it still requires
+approved GitHub credentials.
 
 ## gRPC upstream routes
 

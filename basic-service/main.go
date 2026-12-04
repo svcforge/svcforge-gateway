@@ -14,6 +14,7 @@ import (
 func main() {
 	cfg := config.Default()
 	cfg.App.Name = "basic-service"
+	cfg.Gateway.ListenIP = "127.0.0.1"
 	cfg.Gateway.Port = 8080
 	cfg.Runtime.Components = []config.ComponentConfig{
 		{Name: "cache", Provider: "memory"},
