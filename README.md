@@ -219,45 +219,52 @@ Run the [benchmark suite](bench/run.sh) from the repository root with
 `bash bench/run.sh`. It builds the local gateway and upstream binaries, then
 measures HTTP and gRPC routes with `wrk` at 32 and 128 connections. It includes
 direct HTTP upstream and grpc-gateway reference scenarios, tests 15-byte,
-1 KiB and 10 KiB HTTP GET responses and a POST with a 64-byte JSON body
+1 KiB and 10 KiB HTTP GET responses and a POST with a small JSON body
 (`bench/post.lua`), and repeats each measurement three times. Before
 measuring, it checks that the POST script really sends POST.
 The script keeps raw `wrk` output and a CSV summary in a timestamped `/tmp`
 directory. `BENCH_OUTPUT`, `BENCH_DURATION`, `BENCH_RUNS`, and
 `BENCH_CONNECTIONS` can override defaults. `BENCH_SCENARIOS` accepts a
 comma-separated list of scenario names for focused reruns. See the
-[December 2026 results](bench/results-2026-12-01.md) for the full matrix and
-measurement conditions.
+[December 1 historical report](bench/results-2026-12-01.md) for its full matrix
+and measurement conditions.
 
-### Historical local results
+### Latest macOS loopback results
 
-Measured on 2026-12-01 at revision `33c91eb`, on Apple M5 Pro, macOS arm64,
+Measured on 2026-12-04 at revision `2bea7bc`, on Apple M5 Pro, macOS arm64,
 Go 1.27.4 and wrk 4.2.0, with client, gateway and backends on one host over
 loopback. The gateway used `GOMAXPROCS=4` and the backends used 8. Each value
-is the median of three 5-second runs with 8 wrk threads. "Five plugins"
-enables recovery, access logging (to `/dev/null`), rate limiting, API key
-authentication and Prometheus metrics.
+is the median of three 5-second runs with 8 wrk threads and a 2-second warm-up
+per scenario and connection count. "Five plugins" enables recovery, access
+logging (to `/dev/null`), rate limiting, API key authentication and Prometheus
+metrics.
 
 | Scenario | RPS, 32 conn | RPS, 128 conn | P99, 128 conn |
 | --- | ---: | ---: | ---: |
-| gRPC via svcforge | 100,960 | 123,256 | 1.840 ms |
-| gRPC via svcforge, five plugins | 97,252 | 120,433 | 2.050 ms |
-| gRPC via grpc-gateway v2 (reference) | 89,754 | 104,367 | 2.230 ms |
-| HTTP GET 15 B via svcforge | 117,084 | 120,840 | 1.460 ms |
-| HTTP GET 15 B via svcforge, five plugins | 109,704 | 118,323 | 1.440 ms |
-| HTTP GET 1 KiB via svcforge | 114,883 | 119,593 | 1.470 ms |
-| HTTP GET 10 KiB via svcforge | 79,339 | 85,482 | 2.340 ms |
-| HTTP POST 64 B JSON via svcforge | 116,009 | 116,875 | 1.430 ms |
-| HTTP POST 64 B JSON via svcforge, five plugins | 109,050 | 109,630 | 1.640 ms |
-| HTTP GET 15 B direct, no gateway (reference) | 154,366 | 157,050 | 0.980 ms |
+| gRPC via svcforge | 99,079 | 124,218 | 1.930 ms |
+| gRPC via svcforge, five plugins | 97,335 | 118,563 | 2.150 ms |
+| gRPC via grpc-gateway v2 (reference) | 87,471 | 98,092 | 2.440 ms |
+| HTTP GET 15 B via svcforge | 86,978 | 89,515 | 1.740 ms |
+| HTTP GET 15 B via svcforge, five plugins | 88,715 | 89,312 | 1.870 ms |
+| HTTP GET 1 KiB via svcforge | 85,508 | 89,004 | 1.910 ms |
+| HTTP GET 10 KiB via svcforge | 65,910 | 64,966 | 3.040 ms |
+| HTTP POST small JSON via svcforge | 88,278 | 85,732 | 1.850 ms |
+| HTTP POST small JSON via svcforge, five plugins | 85,426 | 88,372 | 1.870 ms |
+| HTTP GET 15 B direct, no gateway (reference) | 153,452 | 156,331 | 1.020 ms |
 
-All 90 measured runs had zero non-success responses; one run had a single
-wrk socket timeout, described in the results file. The direct row shows the
-cost of the extra proxy hop on this host. gRPC and HTTP rows use different
-backend protocols and response formats, so they are not an interchangeable
-ranking. These loopback numbers do not cover slow upstreams, large request
-bodies, TLS, Linux or traffic between machines; measure with your own
-backends before relying on them.
+All 60 measured runs completed without non-success responses or wrk socket
+errors. Compared with the [December 1 baseline at `33c91eb`](bench/results-2026-12-01.md),
+gRPC throughput was within 2% at 128 connections. HTTP proxy throughput
+was 19–27% lower across these 128-connection scenarios; the 15-byte GET
+without plugins went from 120,840 to 89,515 RPS and from 1.46 to 1.74 ms
+P99. Direct HTTP throughput changed by less than 1%. The measurements were
+made on different dates, so they do not isolate the effect of any one
+change.
+
+The direct row shows the cost of the extra proxy hop on this host. gRPC and
+HTTP rows use different backends and response formats, so they are not an
+interchangeable ranking. These loopback results do not measure slow
+upstreams, larger bodies, TLS, Linux, or traffic between machines.
 
 For CPU profiling, the benchmark gateway accepts `-pprof-addr
 127.0.0.1:6060`. While it is under load, capture a profile with
