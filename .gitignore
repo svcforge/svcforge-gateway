@@ -3,3 +3,5 @@ go.work.sum
 *.test
 
 .DS_Store
+
+.claude/settings.local.json

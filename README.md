@@ -7,13 +7,16 @@ separately from their gRPC services.
 
 ## Local development
 
-The ignored `go.work` in this checkout links the sibling `service-forge` source.
-Run all gateway tests with:
+If you work on the gateway and a sibling `service-forge` checkout together,
+use a local `go.work` to link both modules. Run the gateway tests with:
 
 ```bash
 go test ./gateway/...
+go test -race ./gateway/...
 ```
 
+See the [testing guide](docs/testing.md) for the two-module suite, 512-client
+mixed proxy test, and commands to reproduce the nginx comparison.
 `basic-service` is a minimal standalone gateway process. The `bench` directory
 contains the benchmark backend and gateway examples.
 
@@ -66,18 +69,21 @@ a finite, reusable response. Then the next request can be sent while the
 current body is read. Unknown-length responses keep the slot until complete;
 an SSE response holds it until the stream ends. Requests waiting for
 `100 Continue` and requests when no pipeline slot is available use an
-ordinary keep-alive pool. It opens at most 1024 connections per upstream
-origin; further requests wait up to the route `timeout` (then 504) or
-30 seconds (then 503). Per upstream origin, at most 24 new TCP/TLS
-connections can be established at once, shared across pipelines and all
-pools. Queueing for a new connection counts toward the dial budget and
-route timeout; reusing an open connection does not take a dial slot.
-A request timeout closes its connection. When a pipeline connection attempt
-fails because the upstream is down, requests that need a new pipeline
-connection back off for 100 ms before another attempt. A response whose body ends before
-its `Content-Length` (for example because the upstream reset the
-connection) is treated as a failed request, never forwarded as a success.
-The client-to-gateway protocol is unaffected.
+ordinary keep-alive pool shared per upstream origin. Its initial soft
+limit is 64 connections for HTTP and 128 for HTTPS. Waiting requests can
+reuse a socket as soon as it is released. If requests keep waiting, the
+pool grows up to its existing hard limit of 1024 connections. This is
+not a cap on downstream clients, and it does not change the separate
+upload and large-response pools.
+
+Per upstream origin, at most 24 TCP/TLS connections can be established
+at once, shared across pipelines and all pools. Reuse does not take
+a dial slot. Pool waits respect the route `timeout` (504); the fallback
+pool wait limit is 30 seconds (503). A failed upstream pipeline dial
+backs off for 100 ms before another attempt. A truncated buffered body
+returns 503; if headers of a streamed response have already gone out,
+the gateway closes the downstream connection instead of returning a
+new status. The client-to-gateway protocol is unaffected.
 
 Large responses are streamed. Once a route returns a body larger than
 256 KiB, its requests for the next 10 seconds use a separate keep-alive
@@ -186,7 +192,7 @@ comma-separated list of scenario names for focused reruns. See the
 [December 2026 results](bench/results-2026-12-01.md) for the full matrix and
 measurement conditions.
 
-### Latest results
+### Historical local results
 
 Measured on 2026-12-01 at revision `33c91eb`, on Apple M5 Pro, macOS arm64,
 Go 1.27.4 and wrk 4.2.0, with client, gateway and backends on one host over
@@ -221,6 +227,28 @@ For CPU profiling, the benchmark gateway accepts `-pprof-addr
 `curl -o cpu.pprof 'http://127.0.0.1:6060/debug/pprof/profile?seconds=10'`
 and inspect it with `go tool pprof -top cpu.pprof`. Bind this diagnostic
 endpoint only to loopback.
+
+### Latest nginx comparison
+
+Same-session Colima Linux comparison of svcforge at `457ae01` and
+nginx 1.27.3, with four gateway vCPUs, 2 s warm-up and three alternating
+3 s samples. RPS and P99 are medians. Memory is the median of end-of-run
+container samples, not application heap or an isolated per-scenario peak.
+
+| Scenario | svcforge RPS / P99 / memory | nginx RPS / P99 / memory |
+| --- | ---: | ---: |
+| 15 B HTTP, 256 connections | 226,498 / 2.76 ms / 22.0 MiB | 300,948 / 4.24 ms / 31.9 MiB |
+| 15 B HTTPS upstream, 1024 connections | 164,376 / 10.60 ms / 70.2 MiB | 171,734 / 11.49 ms / 80.4 MiB |
+| 1 MiB download, 64 connections | 15,844 / 9.45 ms / 87.5 MiB | 6,735 / 13.63 ms / 80.4 MiB |
+| 1 MiB upload, 64 connections | 13,296 / 12.54 ms / 57.3 MiB | 7,137 / 14.59 ms / 79.6 MiB |
+
+No request errors were observed. nginx led in small-response throughput
+and P50; svcforge had lower P99 at these points and higher 1 MiB throughput.
+The [P99 follow-up](bench/compare/results-p99-2026-12-04.md) includes P50,
+memory peaks, and the before/after test against the previous svcforge
+pool. See also the [five-gateway rerun](bench/compare/results-2026-12-04.md)
+and the [cold vs. steady HTTPS follow-up](bench/compare/results-perf-followup-2026-12-04.md).
+These results describe this setup, not a production SLO.
 
 ### Gateway comparison
 
@@ -257,9 +285,11 @@ points where the client or backend used more than 90% of its CPUs. `wrk`
 waits for each response before sending the next request, so its
 percentiles understate queueing delay; compare them across gateways rather
 than reading them as absolute service levels. See the
-[December 2026 comparison](bench/compare/results-2026-12-02.md) for
-results, including 503s from svcforge at 1024 connections that the pool
-wait fixed.
+[December 2026 comparison](bench/compare/results-2026-12-03.md), which
+reruns the whole matrix on revision `fbf8cc1` after response and request
+body streaming, and
+[its predecessor](bench/compare/results-2026-12-02.md) for the 503s from
+svcforge at 1024 connections that the pool wait fixed.
 
 `bash bench/alloc.sh` reports B/op and allocs/op from Go benchmarks of the
 HTTP proxy path (GET and POST, 15 B to 10 KiB) and of the gRPC proxy with
@@ -291,5 +321,7 @@ bridge WebSocket or SSE to gRPC. Client-side TLS is not measured: the
 gateway listens for plain HTTP/1.1 only. `bash bench/compare/p1.sh` runs
 every scenario in turn (`BENCH_SOAKS` lists the soak durations, default
 `30m 2h`). See the
-[December 2026 P1 results](bench/compare/results-p1-2026-12-02.md),
-which do not yet include soak runs.
+[December 2026 P1 results](bench/compare/results-2026-12-03.md), measured
+at `fbf8cc1` with a 30-minute soak, and
+[the earlier P1 run](bench/compare/results-p1-2026-12-02.md) for the
+before-streaming numbers.
