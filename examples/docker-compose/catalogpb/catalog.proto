@@ -1,0 +1,11 @@
+syntax = "proto3";
+package catalog.v1;
+import "google/api/annotations.proto";
+option go_package = "github.com/svcforge/svcforge-gateway/examples/docker-compose/catalogpb";
+service Catalog {
+  rpc GetItem(GetItemRequest) returns (GetItemResponse) {
+    option (google.api.http) = { get: "/api/v1/catalog/items/{id}" };
+  }
+}
+message GetItemRequest { string id = 1; }
+message GetItemResponse { string id = 1; string name = 2; }

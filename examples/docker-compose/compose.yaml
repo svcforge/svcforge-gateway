@@ -1,0 +1,36 @@
+services:
+  consul:
+    image: hashicorp/consul:1.21
+    command: ["agent", "-dev", "-client=0.0.0.0"]
+    healthcheck:
+      test: ["CMD-SHELL", "consul operator raft list-peers >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: examples/docker-compose/Dockerfile
+    image: svcforge-gateway-demo:local
+    command: ["gateway"]
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-18080}:8080"
+    depends_on:
+      consul:
+        condition: service_healthy
+      mock-http:
+        condition: service_started
+
+  mock-http:
+    image: svcforge-gateway-demo:local
+    pull_policy: never
+    command: ["mock-http"]
+
+  catalog:
+    image: svcforge-gateway-demo:local
+    pull_policy: never
+    command: ["catalog"]
+    depends_on:
+      consul:
+        condition: service_healthy

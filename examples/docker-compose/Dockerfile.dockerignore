@@ -1,0 +1,13 @@
+*
+!go.mod
+!go.sum
+!gateway/
+!gateway/**/*.go
+gateway/**/*_test.go
+!examples/
+!examples/docker-compose/
+!examples/docker-compose/main.go
+!examples/docker-compose/catalogpb/
+!examples/docker-compose/catalogpb/*.go
+!examples/docker-compose/config/
+!examples/docker-compose/config/**

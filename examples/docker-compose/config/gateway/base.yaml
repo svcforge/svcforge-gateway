@@ -1,0 +1,23 @@
+app:
+  name: gateway-demo
+runtime:
+  components:
+    - name: registry
+      provider: consul
+modules:
+  consul:
+    address: consul:8500
+gateway:
+  listen_ip: 0.0.0.0
+  port: 8080
+  dynamic_routes:
+    poll_interval: 1s
+    timeout: 3s
+    services:
+      catalog: /api/v1/catalog
+  routes:
+    - name: mock-chat
+      method: POST
+      path: /v1/chat/completions
+      target: http://mock-http:8081
+      timeout: 10s

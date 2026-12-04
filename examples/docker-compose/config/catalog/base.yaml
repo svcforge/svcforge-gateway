@@ -1,0 +1,14 @@
+app:
+  name: catalog
+runtime:
+  components:
+    - name: registry
+      provider: consul
+modules:
+  consul:
+    address: consul:8500
+grpc:
+  listen_ip: 0.0.0.0
+  register_ip: catalog
+  port: 9000
+  publish_routes: true

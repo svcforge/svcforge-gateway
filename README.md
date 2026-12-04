@@ -24,6 +24,23 @@ a production deployment. See [Contributing](CONTRIBUTING.md) for tests
 and the [open-source release checklist](docs/open-source-release.md)
 for publication steps.
 
+### Docker Compose demo
+
+Run the gateway with Consul, a mock gRPC service, and a mock HTTP upstream.
+The smoke test checks dynamic route discovery and automatic JSON/SSE
+forwarding on the same HTTP endpoint. Only Docker Compose and curl are
+needed on the host.
+
+```bash
+cd examples/docker-compose
+docker compose up -d --build
+bash smoke.sh
+docker compose down
+```
+
+See the [Compose demo](examples/docker-compose/README.md) for a step-by-step
+test that brings the gRPC route online without restarting the gateway.
+
 ## Local development
 
 If you work on the gateway and a sibling `service-forge` checkout together,
