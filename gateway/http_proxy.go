@@ -160,6 +160,15 @@ func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRout
 	route.overflow = proxy.fallbacks[origin]
 	if route.overflow == nil {
 		route.overflow = newStreamClient(route.pipeline.dial)
+		// Only the ordinary overflow pool starts small. Upload and
+		// warmed download pools can carry long-lived bodies immediately.
+		initial, wait := 64, 3*time.Millisecond
+		if route.target.Scheme == "https" {
+			initial, wait = 128, 12*time.Millisecond
+		}
+		route.overflow.initialConns = initial
+		route.overflow.softConns = initial
+		route.overflow.growAfter = wait
 		proxy.fallbacks[origin] = route.overflow
 	}
 	proxy.pipelines = append(proxy.pipelines, route.pipeline)

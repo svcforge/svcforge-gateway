@@ -78,7 +78,7 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	if !b.readUntil.IsZero() && b.readUntil.Before(readDeadline) {
 		readDeadline = b.readUntil
 	}
-	_ = b.sc.conn.SetReadDeadline(readDeadline)
+	b.sc.setReadDeadline(readDeadline)
 	if b.clientConn != nil {
 		// fasthttp writes what Read returned before reading again.
 		_ = b.clientConn.SetWriteDeadline(now.Add(b.idleTimeout))

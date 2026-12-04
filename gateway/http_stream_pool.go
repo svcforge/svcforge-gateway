@@ -9,6 +9,12 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+type streamWaiter struct {
+	ready    chan *streamConn
+	expandAt int64 // monotonic; zero when soft sizing is disabled
+	growWait time.Duration
+}
+
 var errStreamClientClosed = errors.New("http stream client closed")
 
 // acquire returns an idle connection, unless fresh, or dials a new one while
@@ -28,21 +34,34 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 			s.mu.Unlock()
 			return sc, nil
 		}
-	} else if n := len(s.idle); n > 0 && s.open >= s.maxConns {
-		// Make room for a fresh connection by closing an idle one.
-		sc := s.idle[0]
-		s.idle = slices.Delete(s.idle, 0, 1)
-		s.mu.Unlock()
-		_ = sc.conn.Close()
-		return s.dialSlot(deadline)
 	}
-	if s.open < s.maxConns {
-		s.open++
+	var replaced *streamConn
+	if fresh && s.open >= s.dialLimitLocked() && len(s.idle) > 0 && s.dialing < upstreamMaxConcurrentDials {
+		// Make room for an explicitly fresh socket if an idle one is
+		// occupying the last pool slot.
+		replaced = s.idle[0]
+		s.idle = slices.Delete(s.idle, 0, 1)
+		s.open--
+	}
+	if s.reserveDialLocked() {
 		s.mu.Unlock()
+		if replaced != nil {
+			_ = replaced.conn.Close()
+		}
 		return s.dialSlot(deadline)
 	}
 	wait := make(chan *streamConn, 1)
-	s.waiters = append(s.waiters, wait)
+	w := streamWaiter{ready: wait}
+	if s.growAfter > 0 {
+		delay := s.growAfter
+		if !deadline.IsZero() {
+			delay = max(0, min(delay, time.Until(deadline)/3))
+		}
+		w.expandAt = monoNow() + int64(delay)
+		w.growWait = delay
+	}
+	s.waiters = append(s.waiters, w)
+	s.armGrowthLocked()
 	s.mu.Unlock()
 
 	limit, timeoutErr := pooledConnWaitTimeout, fasthttp.ErrNoFreeConns
@@ -55,13 +74,18 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 	defer timer.Stop()
 	select {
 	case sc := <-wait:
-		return s.handedOver(sc, fresh, deadline)
+		if sc == nil {
+			return s.dialSlot(deadline)
+		}
+		// This connection has just answered a request. Even a stale-socket
+		// retry can use it: unlike the idle stack it did not sit unused.
+		return sc, nil
 	case <-timer.C:
 	case <-s.done:
 		timeoutErr = errStreamClientClosed
 	}
 	s.mu.Lock()
-	if i := slices.Index(s.waiters, wait); i >= 0 {
+	if i := slices.IndexFunc(s.waiters, func(w streamWaiter) bool { return w.ready == wait }); i >= 0 {
 		s.waiters = slices.Delete(s.waiters, i, i+1)
 		s.mu.Unlock()
 		return nil, timeoutErr
@@ -71,29 +95,16 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 	if sc := <-wait; sc != nil {
 		s.release(sc, true)
 	} else {
-		s.freeSlot()
+		s.finishDial(false)
 	}
 	return nil, timeoutErr
-}
-
-// handedOver takes what release handed a waiter: a connection to reuse, or
-// nil for the slot of a closed one.
-func (s *streamClient) handedOver(sc *streamConn, fresh bool, deadline time.Time) (*streamConn, error) {
-	if sc == nil {
-		return s.dialSlot(deadline)
-	}
-	if fresh {
-		_ = sc.conn.Close()
-		return s.dialSlot(deadline)
-	}
-	return sc, nil
 }
 
 // dialSlot dials a connection for a slot the caller already counted in open.
 func (s *streamClient) dialSlot(deadline time.Time) (*streamConn, error) {
 	conn, err := s.dial(deadline)
+	s.finishDial(err == nil)
 	if err != nil {
-		s.freeSlot()
 		return nil, err
 	}
 	return &streamConn{
@@ -103,15 +114,75 @@ func (s *streamClient) dialSlot(deadline time.Time) (*streamConn, error) {
 	}, nil
 }
 
-// freeSlot gives an unused slot to the oldest waiter, or frees it.
-func (s *streamClient) freeSlot() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if w := s.popWaiterLocked(); w != nil {
-		w <- nil
+// Bound pending dials inside each pool too. Requests not yet committed
+// to dialing can take an idle connection as soon as another request ends.
+func (s *streamClient) reserveDialLocked() bool {
+	if s.shut || s.open >= s.dialLimitLocked() || s.dialing >= upstreamMaxConcurrentDials {
+		return false
+	}
+	s.open++
+	s.dialing++
+	return true
+}
+
+func (s *streamClient) startWaitingDialLocked() {
+	for len(s.waiters) > 0 && s.reserveDialLocked() {
+		s.popWaiterLocked() <- nil
+	}
+	s.armGrowthLocked()
+}
+
+func (s *streamClient) dialLimitLocked() int {
+	if s.softConns > 0 {
+		return min(s.softConns, s.maxConns)
+	}
+	return s.maxConns
+}
+
+// One timer per pool, only while the soft limit is actually keeping
+// waiters from dialing. Fast requests normally reuse a released socket
+// before the timer fires. Slow or streaming requests can grow the pool.
+func (s *streamClient) armGrowthLocked() {
+	if s.growTimer != nil || s.shut || len(s.waiters) == 0 || s.softConns <= 0 ||
+		s.softConns >= s.maxConns || s.open < s.softConns {
 		return
 	}
+	// Don't grow on an old queue from the initial dial wave. Give the
+	// connections in this window a full chance to return before growing.
+	s.growTimer = time.AfterFunc(s.waiters[0].growWait, s.growIfQueued)
+}
+
+func (s *streamClient) growIfQueued() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.growTimer = nil
+	if s.shut || len(s.waiters) == 0 || s.open < s.softConns || s.softConns >= s.maxConns {
+		return
+	}
+	if monoNow() >= s.waiters[0].expandAt {
+		s.softConns = min(2*s.softConns, s.maxConns)
+		s.startWaitingDialLocked()
+		return
+	}
+	s.armGrowthLocked()
+}
+
+func (s *streamClient) finishDial(opened bool) {
+	s.mu.Lock()
+	s.dialing--
+	if !opened {
+		s.open--
+	}
+	s.startWaitingDialLocked()
+	s.mu.Unlock()
+}
+
+// freeSlot releases a live connection's pool slot.
+func (s *streamClient) freeSlot() {
+	s.mu.Lock()
 	s.open--
+	s.startWaitingDialLocked()
+	s.mu.Unlock()
 }
 
 // popIdleLocked returns the most recently used idle connection. Call
@@ -143,6 +214,9 @@ func (s *streamClient) reapLocked() []*streamConn {
 	stale := slices.Clone(s.idle[:n])
 	s.idle = slices.Delete(s.idle, 0, n)
 	s.open -= n
+	if s.initialConns > 0 && s.open <= s.initialConns && len(s.waiters) == 0 {
+		s.softConns = s.initialConns
+	}
 	return stale
 }
 
@@ -157,9 +231,9 @@ func (s *streamClient) popWaiterLocked() chan *streamConn {
 		return nil
 	}
 	w := s.waiters[0]
-	s.waiters[0] = nil
+	s.waiters[0] = streamWaiter{}
 	s.waiters = s.waiters[1:]
-	return w
+	return w.ready
 }
 
 // release hands sc to the oldest waiter or keeps it idle when reuse, and
@@ -173,21 +247,19 @@ func (s *streamClient) release(sc *streamConn, reuse bool) {
 	sc.idleSince = monoNow()
 	sc.reused = true
 	s.mu.Lock()
-	if w := s.popWaiterLocked(); w != nil {
-		s.mu.Unlock()
-		w <- sc
-		return
-	}
 	if s.shut {
 		s.open--
 		s.mu.Unlock()
 		_ = sc.conn.Close()
 		return
 	}
+	if w := s.popWaiterLocked(); w != nil {
+		s.mu.Unlock()
+		w <- sc
+		return
+	}
 	s.idle = append(s.idle, sc)
-	stale := s.reapLocked()
 	s.mu.Unlock()
-	closeConns(stale)
 }
 
 // Close closes idle connections and fails waiting and later requests;
@@ -202,6 +274,10 @@ func (s *streamClient) Close() {
 	s.idle = nil
 	s.open -= len(idle)
 	s.shut = true
+	if s.growTimer != nil {
+		s.growTimer.Stop()
+		s.growTimer = nil
+	}
 	close(s.done)
 	s.mu.Unlock()
 	closeConns(idle)

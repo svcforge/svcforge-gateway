@@ -42,18 +42,27 @@ type streamClient struct {
 	maxConns int
 	mu       sync.Mutex
 	open     int
+	dialing  int // slots reserved for new connections, including origin-gate waits
 	idle     []*streamConn
-	waiters  []chan *streamConn
-	shut     bool
-	done     chan struct{} // closed by Close
+	waiters  []streamWaiter
+	// A smaller starting pool reduces socket fanout. It grows if its
+	// oldest waiter cannot get timely reuse. Zero disables soft sizing.
+	initialConns int
+	softConns    int
+	growAfter    time.Duration
+	growTimer    *time.Timer
+	shut         bool
+	done         chan struct{} // closed by Close
 }
 
 type streamConn struct {
-	conn      net.Conn
-	br        *bufio.Reader
-	bw        *bufio.Writer
-	idleSince int64 // monoNow
-	reused    bool
+	conn           net.Conn
+	br             *bufio.Reader
+	bw             *bufio.Writer
+	idleSince      int64 // monoNow
+	readDeadline   time.Time
+	idleWriteUntil time.Time
+	reused         bool
 }
 
 const (
@@ -90,6 +99,14 @@ func (s *streamClient) active(now int64) bool { return now < s.largeUntil.Load()
 func (s *streamClient) noteBody(n int) {
 	if n < 0 || n > streamBufferLimit {
 		s.largeUntil.Store(monoNow() + int64(s.largeFor))
+	}
+}
+
+// The connection is owned by one request or response body at a time.
+func (sc *streamConn) setReadDeadline(deadline time.Time) {
+	if sc.readDeadline != deadline {
+		_ = sc.conn.SetReadDeadline(deadline)
+		sc.readDeadline = deadline
 	}
 }
 
@@ -164,10 +181,18 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 	headerDeadline := deadline
 	if upload != nil {
 		upload.upstream = sc.conn
+		sc.idleWriteUntil = time.Time{}
 		_ = sc.conn.SetWriteDeadline(time.Now().Add(s.idleTimeout))
 	} else if headerDeadline.IsZero() {
-		_ = sc.conn.SetWriteDeadline(time.Now().Add(s.idleTimeout))
+		now := time.Now()
+		// For unconstrained routes, amortize write deadline updates while
+		// still bounding blocked writes roughly by the same idle limit.
+		if !now.Before(sc.idleWriteUntil) {
+			_ = sc.conn.SetWriteDeadline(now.Add(s.idleTimeout))
+			sc.idleWriteUntil = now.Add(min(time.Second, s.idleTimeout/8))
+		}
 	} else {
+		sc.idleWriteUntil = time.Time{}
 		_ = sc.conn.SetWriteDeadline(headerDeadline)
 	}
 	err := req.Write(sc.bw)
@@ -183,7 +208,7 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 			return fail(err, true)
 		}
 		// The upstream stopped taking the body; it may have answered.
-		_ = sc.conn.SetReadDeadline(time.Now().Add(streamEarlyResponseWait))
+		sc.setReadDeadline(time.Now().Add(streamEarlyResponseWait))
 		if _, herr := readFinalHeader(&resp.Header, sc.br); herr != nil {
 			return fail(err, false)
 		}
@@ -192,7 +217,7 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 		if upload != nil && timeout > 0 {
 			headerDeadline = time.Now().Add(timeout)
 		}
-		_ = sc.conn.SetReadDeadline(headerDeadline)
+		sc.setReadDeadline(headerDeadline)
 		if interim, err := readFinalHeader(&resp.Header, sc.br); err != nil {
 			return fail(err, !interim && sc.br.Buffered() == 0)
 		}
@@ -202,7 +227,6 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 		s.release(sc, !resp.ConnectionClose())
 		return streamResult{}, nil
 	}
-	_ = sc.conn.SetReadDeadline(time.Now().Add(s.idleTimeout))
 	length := resp.Header.ContentLength()
 	if length != 0 && isHTTPEventStream(resp.Header.ContentType()) {
 		// Do not wait for the size threshold or EOF. Use downstream chunked
@@ -213,6 +237,9 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 		}, nil
 	}
 	if length >= 0 && length <= streamBufferLimit {
+		if sc.br.Buffered() < length {
+			sc.setReadDeadline(time.Now().Add(s.idleTimeout))
+		}
 		if err := resp.ReadBody(sc.br, 0); err != nil {
 			return fail(err, false)
 		}
