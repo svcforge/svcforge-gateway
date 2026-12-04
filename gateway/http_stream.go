@@ -96,8 +96,9 @@ func (s *streamClient) noteBody(n int) {
 // streamResult is a response from Do: either resp holds the whole body, or
 // body streams it and length is its Content-Length (-1 when unknown).
 type streamResult struct {
-	body   *streamBody
-	length int
+	body        *streamBody
+	length      int
+	eventStream bool
 }
 
 // Do sends req and reads the response headers into resp within timeout (no
@@ -200,6 +201,14 @@ func (s *streamClient) roundTrip(sc *streamConn, req *fasthttp.Request, resp *fa
 	}
 	_ = sc.conn.SetReadDeadline(time.Now().Add(s.idleTimeout))
 	length := resp.Header.ContentLength()
+	if length != 0 && isHTTPEventStream(resp.Header.ContentType()) {
+		// Do not wait for the size threshold or EOF. Use downstream chunked
+		// framing (which fasthttp flushes per chunk), even if the upstream
+		// declared a length. The upstream reader still validates its framing.
+		return streamResult{
+			body: newStreamBody(s, sc, length, resp.ConnectionClose()), length: -1, eventStream: true,
+		}, nil
+	}
 	if length >= 0 && length <= streamBufferLimit {
 		if err := resp.ReadBody(sc.br, 0); err != nil {
 			return fail(err, false)

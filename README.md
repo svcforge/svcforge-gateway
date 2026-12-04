@@ -144,8 +144,17 @@ is prepended to the incoming path; for example, target
 headers, upstream status codes and response bodies are passed through. Global
 and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
 
-This first HTTP step handles ordinary finite HTTP requests. HTTP routes do not
-yet support WebSocket upgrades, service discovery, retry,
+HTTP SSE passthrough uses a non-pipelined upstream connection. On an HTTP
+route, clients can send `Accept: text/event-stream`, or the route can set
+`stream: sse` for clients that do not send the header (including streaming
+POST endpoints). Without either hint, ordinary requests may use the buffered
+pipeline. The gateway flushes an upstream `Content-Type: text/event-stream`
+response as it arrives to HTTP/1.1 clients; it does not rewrite the events.
+The route timeout covers receipt of the upstream response headers, and the
+stream's progress timeout applies after that. Non-SSE responses are handled
+normally. This is separate from the gRPC-to-SSE bridge.
+
+HTTP routes do not yet support WebSocket upgrades, service discovery, retry,
 circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.
 
 ## Performance benchmarks

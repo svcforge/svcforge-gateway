@@ -154,7 +154,7 @@ func TestHTTPRouteRejectsInvalidTargetAndGRPCOptions(t *testing.T) {
 		{Path: "/api", Target: "http://localhost:9000?token=secret"},
 		{Path: "/api", Target: "h2c://localhost:9000"},
 		{Path: "/api", Target: "http+pipeline://localhost:9000"},
-		{Path: "/api", Target: "http://localhost:9000", Stream: "sse"},
+		{Path: "/api", Target: "http://localhost:9000", Stream: "websocket"},
 		{Path: "/api", Target: "http://localhost:9000", RPC: "/svc.Service/Call"},
 	} {
 		cfg := config.Default()

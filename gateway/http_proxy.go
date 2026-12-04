@@ -1,12 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"mime"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +28,7 @@ type httpRoute struct {
 	cfg      config.GatewayRouteConfig
 	target   *url.URL
 	pipeline *pipelineClient
+	sse      bool // this HTTP route expects SSE even without an Accept header
 	// stream carries requests in streaming mode (large responses), and
 	// uploads requests with streamed bodies, which can hold a connection
 	// for as long as the client takes to send.
@@ -109,7 +113,11 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 	if strings.TrimSpace(cfg.Path) == "" {
 		return nil, fmt.Errorf("gateway route path is required")
 	}
-	if cfg.Service != "" || cfg.Stream != "" || cfg.PoolSize != 0 || cfg.LoadBalance != "" || cfg.Retry != nil || cfg.CircuitBreaker != nil || len(cfg.ForwardClaims) != 0 {
+	stream := strings.ToLower(strings.TrimSpace(cfg.Stream))
+	if stream != "" && stream != "sse" {
+		return nil, fmt.Errorf("gateway HTTP route %s: only stream: sse is supported", routeLabel(cfg))
+	}
+	if cfg.Service != "" || cfg.PoolSize != 0 || cfg.LoadBalance != "" || cfg.Retry != nil || cfg.CircuitBreaker != nil || len(cfg.ForwardClaims) != 0 {
 		return nil, fmt.Errorf("gateway HTTP route %s uses a gRPC-only option", routeLabel(cfg))
 	}
 	target, err := url.Parse(strings.TrimSpace(cfg.Target))
@@ -127,7 +135,7 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 		}
 		addr = net.JoinHostPort(target.Hostname(), port)
 	}
-	route := &httpRoute{cfg: cfg, target: target, pipeline: newPipelineClient(addr)}
+	route := &httpRoute{cfg: cfg, target: target, pipeline: newPipelineClient(addr), sse: stream == "sse"}
 	if target.Scheme == "https" {
 		route.pipeline.serverName = target.Hostname()
 		route.pipeline.setTLSConfig(nil)
@@ -214,7 +222,10 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		req.SetBodyStream(upload, c.Request().Header.ContentLength())
 		return p.invokeStream(c, route, route.uploads, req, resp, requestID)
 	}
-	if pipelineable(req) && route.stream.active(monoNow()) {
+	// A long-lived response must not use a shared pipelined connection.
+	// Use the Accept hint or the route setting before sending the request;
+	// do not replay requests (notably POST) after seeing the response type.
+	if route.sse || acceptsHTTPEventStream(&req.Header) || (pipelineable(req) && route.stream.active(monoNow())) {
 		return p.invokeStream(c, route, route.stream, req, resp, requestID)
 	}
 	err := errPipelineSaturated
@@ -261,6 +272,10 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamC
 	if err != nil {
 		return nil, uploadError(c, err)
 	}
+	if result.eventStream && !c.Request().Header.IsHTTP11() {
+		_ = result.body.Close()
+		return nil, withHTTPStatus(sferrors.New(sferrors.CodeInvalidArgument, "SSE proxy requires HTTP/1.1"), fiber.StatusHTTPVersionNotSupported)
+	}
 	stripResponseHopHeaders(&resp.Header)
 	resp.Header.CopyTo(&c.Response().Header)
 	if result.body != nil && result.length < 0 && !c.Request().Header.IsHTTP11() {
@@ -274,7 +289,12 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamC
 		result.body = nil
 	}
 	if result.body != nil {
-		route.stream.noteBody(-1)
+		if result.eventStream {
+			c.Response().ImmediateHeaderFlush = true
+			c.Set("X-Accel-Buffering", "no")
+		} else {
+			route.stream.noteBody(-1)
+		}
 		result.body.clientConn = c.Context().Conn()
 		// fasthttp closes the body once written, or when the response is
 		// discarded, which releases the upstream connection.
@@ -286,6 +306,37 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamC
 		c.Set(fiber.HeaderXRequestID, requestID)
 	}
 	return handledResponse{}, nil
+}
+
+const httpEventStream = "text/event-stream"
+
+func isHTTPEventStream(contentType []byte) bool {
+	mediaType, _, _ := bytes.Cut(contentType, []byte(";"))
+	return bytes.EqualFold(bytes.TrimSpace(mediaType), []byte(httpEventStream))
+}
+
+func acceptsHTTPEventStream(h *fasthttp.RequestHeader) bool {
+	for _, value := range h.PeekAll("Accept") {
+		for len(value) > 0 {
+			var entry []byte
+			entry, value, _ = bytes.Cut(value, []byte(","))
+			if !isHTTPEventStream(entry) {
+				continue
+			}
+			_, params, err := mime.ParseMediaType(string(entry))
+			if err != nil {
+				continue
+			}
+			if q, ok := params["q"]; ok {
+				v, err := strconv.ParseFloat(q, 64)
+				if err != nil || !(v > 0 && v <= 1) {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // uploadError maps a failed request whose body was streamed: an upload over
