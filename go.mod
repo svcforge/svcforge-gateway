@@ -10,7 +10,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.27.3
 	github.com/prometheus/client_golang v1.4.0
-	github.com/svcforge/service-forge v0.1.0-preview.3
+	github.com/svcforge/service-forge v0.1.0-preview.4
 	github.com/valyala/fasthttp v1.52.0
 	golang.org/x/sync v0.18.0
 	golang.org/x/sys v0.39.0

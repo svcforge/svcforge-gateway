@@ -236,6 +236,8 @@ github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/svcforge/service-forge v0.1.0-preview.3 h1:wPdPL33R/Yr0COVHkYLjiCAVczrzSe9zR3+izLxqfQk=
 github.com/svcforge/service-forge v0.1.0-preview.3/go.mod h1:SjSFvjb5uL8EShqeshI8eJP/xwuDG3+e+sJU+MOBD4w=
+github.com/svcforge/service-forge v0.1.0-preview.4 h1:tiMrfFLs85ClICLyQQqeeIubWJiNyZ273KHIn4beLm8=
+github.com/svcforge/service-forge v0.1.0-preview.4/go.mod h1:HuBRJaTf0povLNAAIQ0UwcZtNgO0OZCfXYf7+Bd2Nso=
 github.com/tinylib/msgp v1.2.5 h1:WeQg1whrXRFiZusidTQqzETkRpGjFjcIhW6uqWH09po=
 github.com/tinylib/msgp v1.2.5/go.mod h1:ykjzy2wzgrlvpDCRc4LA8UXy6D8bzMSuAF3WD57Gok0=
 github.com/tv42/httpunix v0.0.0-20150427012821-b75d8614f926/go.mod h1:9ESjWnEqriFuLhtthL60Sar/7RFoluCcXsuvEwTV5KM=

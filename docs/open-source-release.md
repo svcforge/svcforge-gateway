@@ -9,12 +9,12 @@ dependency availability.
 
 ## Before changing visibility
 
-- [ ] **Confirm rights and licensing.** Have the maintainers or rights
-  holders approve the public scope and choose an open-source license for
-  the gateway. Check the license terms of the exact pinned Service Forge
-  version and code moved from it. Determine whether it needs a licensed
-  release and a dependency bump. Add the approved license and required
-  notices; do not confuse public visibility with a license.
+- [ ] **Confirm publication rights and dependency release.** Apache-2.0
+  is the selected license for both projects. Confirm authorizations and
+  preserve any applicable third-party notices. Starting with this release
+  the gateway pins Service Forge `v0.1.0-preview.4`, whose published tag
+  includes the Apache-2.0 license. Do not substitute the older
+  `v0.1.0-preview.3` tag, which predates that license file.
 - [ ] **Review what would become public.** Audit reachable commits,
   branch and tag names, authors' public metadata, release archives,
   issues and PRs, Actions logs and artifacts. Include private service

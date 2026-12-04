@@ -50,8 +50,8 @@ import "github.com/svcforge/svcforge-gateway/gateway"
 The gateway uses configuration, lifecycle, error and registry packages
 from the public [Service Forge](https://github.com/svcforge/service-forge)
 module. Its version is pinned in `go.mod`; a sibling checkout is optional.
-While the gateway repository itself is private, access to it still requires
-approved GitHub credentials.
+The release build check verifies the module without GitHub credentials
+or a local Go workspace.
 
 ## gRPC upstream routes
 
@@ -345,3 +345,7 @@ every scenario in turn (`BENCH_SOAKS` lists the soak durations, default
 at `fbf8cc1` with a 30-minute soak, and
 [the earlier P1 run](bench/compare/results-p1-2026-12-02.md) for the
 before-streaming numbers.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
