@@ -41,6 +41,7 @@ type pipeCall struct {
 	timer  *time.Timer
 	state  atomic.Int32
 	err    error
+	stream *streamBody // only set when an HTTP response takes ownership of a pipeline connection
 }
 
 func (c *pipelineClient) acquireCall() *pipeCall {
@@ -59,6 +60,10 @@ func (c *pipelineClient) acquireCall() *pipeCall {
 // A kept call keeps its body buffer unless the buffer is larger than
 // pipelineMaxKeptBody or would take the kept total past keptBodyBudget.
 func (c *pipelineClient) releaseCall(call *pipeCall) {
+	if call.stream != nil {
+		_ = call.stream.Close() // the waiting caller timed out before handoff
+		call.stream = nil
+	}
 	call.resp.Header.Reset()
 	call.resp.SkipBody = false
 	call.err = nil
@@ -95,12 +100,21 @@ func (call *pipeCall) complete(err error) {
 // (Response.Read returns the partial body with no error). A reset still
 // ends a body delimited by the connection closing.
 func readResponse(resp *fasthttp.Response, br *bufio.Reader) error {
+	if err := readResponseHeader(resp, br); err != nil {
+		return err
+	}
+	return readResponseBody(resp, br)
+}
+
+func readResponseHeader(resp *fasthttp.Response, br *bufio.Reader) error {
 	// Empty the body but keep its buffer: a response without a body must
 	// not carry the previous response's bytes.
 	resp.SwapBody(resp.SwapBody(nil)[:0])
-	if _, err := readFinalHeader(&resp.Header, br); err != nil {
-		return err
-	}
+	_, err := readFinalHeader(&resp.Header, br)
+	return err
+}
+
+func readResponseBody(resp *fasthttp.Response, br *bufio.Reader) error {
 	if resp.SkipBody || !bodyAllowedForStatus(resp.Header.StatusCode()) {
 		// No body, so no trailer either, even if the header says chunked:
 		// reading one would consume the next pipelined response.

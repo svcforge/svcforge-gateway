@@ -2,14 +2,18 @@ package gateway
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/svcforge/service-forge/core/app"
+	"github.com/svcforge/service-forge/core/config"
 	"github.com/valyala/fasthttp"
 )
 
@@ -32,7 +36,7 @@ func TestPipelineClientBacksOffAfterDialFailure(t *testing.T) {
 	client.dialBackoff = time.Hour
 	refused := errors.New("connection refused")
 	var dials atomic.Int32
-	client.dialFunc = func() (net.Conn, error) {
+	client.dialFunc = func(time.Time) (net.Conn, error) {
 		dials.Add(1)
 		return nil, refused
 	}
@@ -62,7 +66,7 @@ func TestPipelineClientDialsAgainAfterBackoff(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)
 	var dials atomic.Int32
-	client.dialFunc = func() (net.Conn, error) {
+	client.dialFunc = func(time.Time) (net.Conn, error) {
 		dials.Add(1)
 		if down.Load() {
 			return nil, errors.New("connection refused")
@@ -92,5 +96,72 @@ func TestPipelineClientDialsAgainAfterBackoff(t *testing.T) {
 	}
 	if err := pipelineDo(t, client, url); err != nil {
 		t.Fatalf("redial after a successful dial: %v", err)
+	}
+}
+
+func TestHTTPOriginSharesDialLimitAndRecoversAfterQueueTimeout(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "ok")
+	}))
+	t.Cleanup(up.Close)
+	cfg := config.Default()
+	const budget = 120 * time.Millisecond
+	cfg.Gateway.Routes = []config.GatewayRouteConfig{
+		{Method: "*", Path: "/first", Target: up.URL, Timeout: budget},
+		{Method: "*", Path: "/second", Target: up.URL, Timeout: budget},
+	}
+	gw := New()
+	if err := gw.Init(t.Context(), app.New(cfg, app.WithLogger(noopLogger{}))); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.httpProxy.close)
+	first, second := gw.httpProxy.pipelines[0], gw.httpProxy.pipelines[1]
+	gate := first.dialGate
+	if gate != second.dialGate || cap(gate) != upstreamMaxConcurrentDials {
+		t.Fatalf("routes do not share the expected origin dial limit")
+	}
+	second.maxConns = 0 // exercise fallback from a different route
+	base := serveGateway(t, gw)
+	for range cap(gate) {
+		gate <- struct{}{}
+	}
+	client := &http.Client{Timeout: time.Second}
+	check := func(method, path string, body io.Reader, status int) {
+		t.Helper()
+		req, err := http.NewRequest(method, base+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != status {
+			t.Fatalf("%s %s: status %d, want %d", method, path, resp.StatusCode, status)
+		}
+	}
+	check(http.MethodGet, "/first", nil, http.StatusGatewayTimeout)
+	check(http.MethodGet, "/second", nil, http.StatusGatewayTimeout)
+	// Hiding the length makes this a streamed upload on the first route.
+	check(http.MethodPost, "/first", io.MultiReader(strings.NewReader("body")), http.StatusGatewayTimeout)
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("upstream saw %d requests while dial slots were blocked", n)
+	}
+	if first.dialFailure.Load() != nil {
+		t.Fatal("a local queue timeout was cached as an upstream outage")
+	}
+	for range cap(gate) {
+		<-gate
+	}
+	check(http.MethodGet, "/first", nil, http.StatusOK)
+	check(http.MethodGet, "/second", nil, http.StatusOK)
+	check(http.MethodPost, "/first", io.MultiReader(strings.NewReader("body")), http.StatusOK)
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("upstream saw %d requests after recovery, want 3", n)
 	}
 }

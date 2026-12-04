@@ -30,6 +30,17 @@ registry packages. The GitHub repository is private; users with access can
 fetch it by setting `GOPRIVATE=github.com/svcforge/*` and configuring Git
 credentials for GitHub.
 
+## gRPC upstream routes
+
+For a route with `rpc`, the gateway selects the downstream handler at
+startup from the registered proxy for that method: a unary invoker gives a
+normal response (default method POST); a server-streaming proxy gives SSE
+(default GET); and a bidirectional proxy gives a GET WebSocket endpoint.
+The route config no longer has a `stream` field; remove it from existing
+YAML and Go configuration literals. If both a unary and a streaming proxy
+are registered for the same RPC, the gateway fails startup rather than
+choosing between them.
+
 ## HTTP upstream routes
 
 An HTTP route has an `http://` or `https://` target and no `rpc`. Existing
@@ -49,17 +60,21 @@ Use `method: "*"` to forward every HTTP method on the route. If omitted,
 an HTTP route defaults to GET.
 
 The gateway talks HTTP/1.1 to every upstream, over TLS for `https://`
-targets, and pipelines requests: each route shares four upstream
-connections, and concurrent requests are written and read in batches, which
-cuts per-request socket system calls. Requests that wait for a
-`100 Continue` response, and overflow beyond 64 in-flight requests per
-connection, use a regular keep-alive connection pool. The pool opens at
-most 1024 connections per upstream host; further requests wait for a free
-connection, up to the route `timeout` (then 504) or 30 seconds (then 503).
-A request timeout closes its connection. When opening an upstream connection
-fails, for example because the upstream is down, requests on that route that
-need a new connection fail at once with 503 for the next 100 ms; then one
-request tries to connect again. A response whose body ends before
+targets, and can share four pipeline connections per route. A connection
+does not accept another request until the current response headers confirm
+a finite, reusable response. Then the next request can be sent while the
+current body is read. Unknown-length responses keep the slot until complete;
+an SSE response holds it until the stream ends. Requests waiting for
+`100 Continue` and requests when no pipeline slot is available use an
+ordinary keep-alive pool. It opens at most 1024 connections per upstream
+origin; further requests wait up to the route `timeout` (then 504) or
+30 seconds (then 503). Per upstream origin, at most 24 new TCP/TLS
+connections can be established at once, shared across pipelines and all
+pools. Queueing for a new connection counts toward the dial budget and
+route timeout; reusing an open connection does not take a dial slot.
+A request timeout closes its connection. When a pipeline connection attempt
+fails because the upstream is down, requests that need a new pipeline
+connection back off for 100 ms before another attempt. A response whose body ends before
 its `Content-Length` (for example because the upstream reset the
 connection) is treated as a failed request, never forwarded as a success.
 The client-to-gateway protocol is unaffected.
@@ -125,10 +140,8 @@ order, so a slow response would delay every request queued behind it. The
 gateway watches for this: when a pipelined connection has waited more than
 20 ms for a response, the route stops pipelining for 5 seconds and sends
 every request through the keep-alive pool, where each request has its own
-connection. Pipelining then resumes with one in-flight request per
-connection, doubling every 100 ms up to 64, so at most a few requests can
-queue behind the next slow response before it is noticed. Requests already
-queued behind a slow response still wait for it. An upstream that usually
+connection. Pipelining resumes after the cooldown, still gated by response headers.
+An upstream that usually
 takes longer than 20 ms per response (a remote network, a database behind
 it) keeps its route on the pool, with one connection per concurrent
 request. Give HTTP routes a `timeout`. The
@@ -144,15 +157,15 @@ is prepended to the incoming path; for example, target
 headers, upstream status codes and response bodies are passed through. Global
 and route-level gateway plugins apply to HTTP routes as they do to gRPC routes.
 
-HTTP SSE passthrough uses a non-pipelined upstream connection. On an HTTP
-route, clients can send `Accept: text/event-stream`, or the route can set
-`stream: sse` for clients that do not send the header (including streaming
-POST endpoints). Without either hint, ordinary requests may use the buffered
-pipeline. The gateway flushes an upstream `Content-Type: text/event-stream`
-response as it arrives to HTTP/1.1 clients; it does not rewrite the events.
-The route timeout covers receipt of the upstream response headers, and the
-stream's progress timeout applies after that. Non-SSE responses are handled
-normally. This is separate from the gRPC-to-SSE bridge.
+Ordinary HTTP routes automatically detect an upstream
+`Content-Type: text/event-stream` and flush headers and events as they arrive
+to HTTP/1.1 clients. The decision does not use the client's `Accept` header
+or request body. The same endpoint, such as `POST /v1/chat/completions`, can
+return an ordinary JSON response, including errors, with no per-route
+stream setting. After SSE headers, the progress timeout governs the
+response, not the route's initial response deadline. On Linux and macOS,
+a downstream TCP disconnect also cancels an idle SSE stream without
+waiting for another upstream event.
 
 HTTP routes do not yet support WebSocket upgrades, service discovery, retry,
 circuit breaker, gRPC connection pool settings, or claim-to-metadata forwarding.

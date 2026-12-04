@@ -13,7 +13,7 @@ import (
 // dialing in-memory pipes, and counts its dials.
 func newPipeStreamClient(t *testing.T, dials *int) *streamClient {
 	t.Helper()
-	s := newStreamClient(func() (net.Conn, error) {
+	s := newStreamClient(func(time.Time) (net.Conn, error) {
 		*dials++
 		client, server := net.Pipe()
 		t.Cleanup(func() { _ = server.Close() })
@@ -72,7 +72,7 @@ func TestStreamClientWaitsForAFreeConnection(t *testing.T) {
 
 func TestStreamClientDialFailureFreesSlot(t *testing.T) {
 	dialErr := errors.New("refused")
-	s := newStreamClient(func() (net.Conn, error) { return nil, dialErr })
+	s := newStreamClient(func(time.Time) (net.Conn, error) { return nil, dialErr })
 	s.maxConns = 1
 	for range 3 {
 		if _, err := s.acquire(time.Now().Add(20*time.Millisecond), false); !errors.Is(err, dialErr) {

@@ -174,7 +174,7 @@ func TestStreamClientNeverResendsStreamedBody(t *testing.T) {
 		}
 	}()
 	addr := listener.Addr().String()
-	s := newStreamClient(func() (net.Conn, error) {
+	s := newStreamClient(func(time.Time) (net.Conn, error) {
 		dials.Add(1)
 		return net.Dial("tcp", addr)
 	})

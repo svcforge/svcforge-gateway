@@ -20,7 +20,7 @@ import (
 // startScriptedUpstream address.
 func newScriptedStreamClient(t *testing.T, addr string) *streamClient {
 	t.Helper()
-	s := newStreamClient(func() (net.Conn, error) { return net.Dial("tcp", addr) })
+	s := newStreamClient(func(time.Time) (net.Conn, error) { return net.Dial("tcp", addr) })
 	s.maxConns = 1
 	t.Cleanup(s.Close)
 	return s

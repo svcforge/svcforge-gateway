@@ -10,6 +10,7 @@ import (
 	"time"
 
 	wsclient "github.com/fasthttp/websocket"
+	"github.com/gofiber/fiber/v2"
 	"github.com/svcforge/service-forge/core/app"
 	"github.com/svcforge/service-forge/core/config"
 	"google.golang.org/grpc"
@@ -157,7 +158,6 @@ func TestBidiStreamProxyEchoesFrames(t *testing.T) {
 		Path:   "/ws/echo",
 		Target: target,
 		RPC:    "/test.Echo/Stream",
-		Stream: "bidi",
 	})
 
 	conn := dialWS(t, "ws://"+addr+"/ws/echo")
@@ -197,7 +197,6 @@ func TestServerStreamProxyDeliversSSE(t *testing.T) {
 		Path:   "/sse/feed",
 		Target: target,
 		RPC:    "/test.Feed/Stream",
-		Stream: "sse",
 	})
 
 	resp, err := http.Get("http://" + addr + "/sse/feed?service=tick")
@@ -227,7 +226,6 @@ func TestBidiStreamProxyEchoesFrames_Binary(t *testing.T) {
 		Path:   "/ws/echo-bin",
 		Target: target,
 		RPC:    "/test.Echo/Stream",
-		Stream: "bidi",
 	})
 
 	conn := dialWS(t, "ws://"+addr+"/ws/echo-bin")
@@ -269,7 +267,6 @@ func TestBidiStreamProxyEncodingLockedPerConnection(t *testing.T) {
 		Path:   "/ws/echo-mixed",
 		Target: target,
 		RPC:    "/test.Echo/Stream",
-		Stream: "bidi",
 	})
 
 	textConn := dialWS(t, "ws://"+addr+"/ws/echo-mixed")
@@ -316,7 +313,7 @@ func TestBidiStreamProxyEncodingLockedPerConnection(t *testing.T) {
 	}
 }
 
-func TestStreamRouteRequiresRegisteredProxy(t *testing.T) {
+func TestUnregisteredStreamRPCFailsRouteStartup(t *testing.T) {
 	unregisterStreamProxy("/test.Echo/Stream")
 	target := startEchoStreamServer(t)
 
@@ -325,12 +322,54 @@ func TestStreamRouteRequiresRegisteredProxy(t *testing.T) {
 		Path:   "/ws/echo",
 		Target: target,
 		RPC:    "/test.Echo/Stream",
-		Stream: "bidi",
 	}}
 
 	runtime := app.New(cfg, app.WithLogger(noopLogger{}))
 	gw := New()
 	if err := gw.Init(context.Background(), runtime); err == nil {
-		t.Fatal("expected missing stream proxy error")
+		t.Fatal("expected missing RPC proxy error")
 	}
+}
+
+func TestGRPCRouteInfersRegisteredProxyType(t *testing.T) {
+	const rpc = "/test.Route/Call"
+	newMessage := func() proto.Message { return &wrapperspb.StringValue{} }
+	cfg := config.GatewayRouteConfig{Path: "/test", Service: "test", RPC: rpc}
+	t.Cleanup(func() {
+		unregisterProxyInvoker(rpc)
+		unregisterStreamProxy(rpc)
+	})
+
+	check := func(cfg config.GatewayRouteConfig, wantMethod, wantStream string) {
+		t.Helper()
+		route, err := newProxyRoute(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotStream := ""
+		if route.streamCodec != nil {
+			gotStream = route.streamCodec.kind
+		}
+		if route.cfg.Method != wantMethod || gotStream != wantStream || (route.invoker != nil) != (wantStream == "") {
+			t.Fatalf("method=%q stream=%q unary=%t; want %q %q", route.cfg.Method, gotStream, route.invoker != nil, wantMethod, wantStream)
+		}
+	}
+	wantError := func(cfg config.GatewayRouteConfig, part string) {
+		t.Helper()
+		if _, err := newProxyRoute(cfg); err == nil || !strings.Contains(err.Error(), part) {
+			t.Fatalf("error=%v, want %q", err, part)
+		}
+	}
+
+	wantError(cfg, "not registered")
+	MustRegisterProxyInvoker(rpc, func(context.Context, *fiber.Ctx, *grpc.ClientConn) (any, error) { return nil, nil })
+	check(cfg, "POST", "")
+
+	MustRegisterServerStreamProxy(rpc, newMessage, newMessage)
+	wantError(cfg, "both unary and stream")
+
+	unregisterProxyInvoker(rpc)
+	check(cfg, "GET", "sse")
+	cfg.Method = "POST"
+	check(cfg, "POST", "sse") // an explicitly configured method still wins
 }

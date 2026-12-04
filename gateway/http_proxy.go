@@ -6,10 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"mime"
 	"net"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,18 +26,19 @@ type httpRoute struct {
 	cfg      config.GatewayRouteConfig
 	target   *url.URL
 	pipeline *pipelineClient
-	sse      bool // this HTTP route expects SSE even without an Accept header
 	// stream carries requests in streaming mode (large responses), and
 	// uploads requests with streamed bodies, which can hold a connection
 	// for as long as the client takes to send.
-	stream  *streamClient
-	uploads *streamClient
+	stream   *streamClient
+	uploads  *streamClient
+	overflow *streamClient // shared by routes with the same upstream origin
 	// uriPrefix is scheme://host/basePath, precomputed for the hot path.
 	uriPrefix string
 }
 
 type httpProxy struct {
-	client    *fasthttp.Client
+	fallbacks map[string]*streamClient // per-origin ordinary keep-alive pools
+	dialGates map[string]upstreamDialGate
 	pipelines []*pipelineClient
 	// streams holds each route's stream client, for close and tests.
 	streams []*streamClient
@@ -81,26 +80,22 @@ func checkBodyComplete(resp *fasthttp.Response, skipBody bool) error {
 }
 
 func newHTTPProxy() *httpProxy {
-	return &httpProxy{client: &fasthttp.Client{
-		NoDefaultUserAgentHeader: true,
-		DisablePathNormalizing:   true,
-		MaxConnsPerHost:          pooledMaxConnsPerHost,
-		MaxConnWaitTimeout:       pooledConnWaitTimeout,
-	}}
+	return &httpProxy{fallbacks: make(map[string]*streamClient), dialGates: make(map[string]upstreamDialGate)}
 }
 
 // setTLSConfig sets the client TLS configuration for https:// upstreams on
 // both the pipelined and pooled paths. It applies to connections dialed
 // afterwards; nil uses the system roots.
 func (p *httpProxy) setTLSConfig(cfg *tls.Config) {
-	p.client.TLSConfig = cfg
 	for _, pipeline := range p.pipelines {
 		pipeline.setTLSConfig(cfg)
 	}
 }
 
 func (p *httpProxy) close() {
-	p.client.CloseIdleConnections()
+	for _, pool := range p.fallbacks {
+		pool.Close()
+	}
 	for _, pipeline := range p.pipelines {
 		pipeline.Close()
 	}
@@ -112,10 +107,6 @@ func (p *httpProxy) close() {
 func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 	if strings.TrimSpace(cfg.Path) == "" {
 		return nil, fmt.Errorf("gateway route path is required")
-	}
-	stream := strings.ToLower(strings.TrimSpace(cfg.Stream))
-	if stream != "" && stream != "sse" {
-		return nil, fmt.Errorf("gateway HTTP route %s: only stream: sse is supported", routeLabel(cfg))
 	}
 	if cfg.Service != "" || cfg.PoolSize != 0 || cfg.LoadBalance != "" || cfg.Retry != nil || cfg.CircuitBreaker != nil || len(cfg.ForwardClaims) != 0 {
 		return nil, fmt.Errorf("gateway HTTP route %s uses a gRPC-only option", routeLabel(cfg))
@@ -135,15 +126,16 @@ func newHTTPRoute(cfg config.GatewayRouteConfig) (*httpRoute, error) {
 		}
 		addr = net.JoinHostPort(target.Hostname(), port)
 	}
-	route := &httpRoute{cfg: cfg, target: target, pipeline: newPipelineClient(addr), sse: stream == "sse"}
+	route := &httpRoute{cfg: cfg, target: target, pipeline: newPipelineClient(addr)}
+	route.pipeline.headerGate = true
 	if target.Scheme == "https" {
 		route.pipeline.serverName = target.Hostname()
 		route.pipeline.setTLSConfig(nil)
 	}
 	// The stream client dials through the pipeline client, so both share
 	// its TLS configuration.
-	route.stream = newStreamClient(route.pipeline.dialUnlocked)
-	route.uploads = newStreamClient(route.pipeline.dialUnlocked)
+	route.stream = newStreamClient(route.pipeline.dial)
+	route.uploads = newStreamClient(route.pipeline.dial)
 	route.uriPrefix = target.Scheme + "://" + target.Host + strings.TrimSuffix(target.EscapedPath(), "/")
 	return route, nil
 }
@@ -156,6 +148,19 @@ func (g *Gateway) mountHTTPRoute(cfg *config.Config, routeCfg config.GatewayRout
 	route, err := newHTTPRoute(routeCfg)
 	if err != nil {
 		return err
+	}
+	origin := route.target.Scheme + "://" + strings.ToLower(route.target.Host)
+	dialOrigin := route.target.Scheme + "://" + strings.ToLower(route.pipeline.addr)
+	gate := proxy.dialGates[dialOrigin]
+	if gate == nil {
+		gate = make(upstreamDialGate, upstreamMaxConcurrentDials)
+		proxy.dialGates[dialOrigin] = gate
+	}
+	route.pipeline.dialGate = gate
+	route.overflow = proxy.fallbacks[origin]
+	if route.overflow == nil {
+		route.overflow = newStreamClient(route.pipeline.dial)
+		proxy.fallbacks[origin] = route.overflow
 	}
 	proxy.pipelines = append(proxy.pipelines, route.pipeline)
 	proxy.streams = append(proxy.streams, route.stream, route.uploads)
@@ -222,17 +227,24 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		req.SetBodyStream(upload, c.Request().Header.ContentLength())
 		return p.invokeStream(c, route, route.uploads, req, resp, requestID)
 	}
-	// A long-lived response must not use a shared pipelined connection.
-	// Use the Accept hint or the route setting before sending the request;
-	// do not replay requests (notably POST) after seeing the response type.
-	if route.sse || acceptsHTTPEventStream(&req.Header) || (pipelineable(req) && route.stream.active(monoNow())) {
+	if pipelineable(req) && route.stream.active(monoNow()) {
 		return p.invokeStream(c, route, route.stream, req, resp, requestID)
 	}
 	err := errPipelineSaturated
 	if pipelineable(req) {
 		if err = route.pipeline.Do(req, c.Response(), route.cfg.Timeout); err == nil {
-			route.stream.noteBody(len(c.Response().Body()))
-			stripResponseHopHeaders(&c.Response().Header)
+			response := c.Response()
+			stripResponseHopHeaders(&response.Header)
+			if body, ok := response.BodyStream().(*streamBody); ok {
+				if !c.Request().Header.IsHTTP11() {
+					_ = response.CloseBodyStream()
+					response.Header.Reset()
+					return nil, httpEventStreamVersionError()
+				}
+				prepareHTTPEventStream(c, body)
+			} else {
+				route.stream.noteBody(len(response.Body()))
+			}
 			if requestID != "" {
 				c.Set(fiber.HeaderXRequestID, requestID)
 			}
@@ -240,28 +252,9 @@ func (p *httpProxy) Invoke(c *fiber.Ctx, route *httpRoute) (any, error) {
 		}
 	}
 	if errors.Is(err, errPipelineSaturated) {
-		if route.cfg.Timeout > 0 {
-			err = p.client.DoTimeout(req, resp, route.cfg.Timeout)
-		} else {
-			err = p.client.Do(req, resp)
-		}
-		if err == nil {
-			err = checkBodyComplete(resp, req.Header.IsHead() || resp.SkipBody)
-		}
+		return p.invokeStream(c, route, route.overflow, req, resp, requestID)
 	}
-	if err != nil {
-		return nil, upstreamError(err)
-	}
-	route.stream.noteBody(len(resp.Body()))
-	stripResponseHopHeaders(&resp.Header)
-	resp.Header.CopyTo(&c.Response().Header)
-	// Exchange body buffers instead of dropping one, so neither pooled
-	// response has to allocate a fresh buffer next time.
-	resp.SwapBody(c.Response().SwapBody(resp.SwapBody(nil))[:0])
-	if requestID != "" {
-		c.Set(fiber.HeaderXRequestID, requestID)
-	}
-	return handledResponse{}, nil
+	return nil, upstreamError(err)
 }
 
 // invokeStream forwards a request on a route in streaming mode. A large
@@ -274,7 +267,7 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamC
 	}
 	if result.eventStream && !c.Request().Header.IsHTTP11() {
 		_ = result.body.Close()
-		return nil, withHTTPStatus(sferrors.New(sferrors.CodeInvalidArgument, "SSE proxy requires HTTP/1.1"), fiber.StatusHTTPVersionNotSupported)
+		return nil, httpEventStreamVersionError()
 	}
 	stripResponseHopHeaders(&resp.Header)
 	resp.Header.CopyTo(&c.Response().Header)
@@ -290,8 +283,7 @@ func (p *httpProxy) invokeStream(c *fiber.Ctx, route *httpRoute, client *streamC
 	}
 	if result.body != nil {
 		if result.eventStream {
-			c.Response().ImmediateHeaderFlush = true
-			c.Set("X-Accel-Buffering", "no")
+			prepareHTTPEventStream(c, result.body)
 		} else {
 			route.stream.noteBody(-1)
 		}
@@ -315,28 +307,15 @@ func isHTTPEventStream(contentType []byte) bool {
 	return bytes.EqualFold(bytes.TrimSpace(mediaType), []byte(httpEventStream))
 }
 
-func acceptsHTTPEventStream(h *fasthttp.RequestHeader) bool {
-	for _, value := range h.PeekAll("Accept") {
-		for len(value) > 0 {
-			var entry []byte
-			entry, value, _ = bytes.Cut(value, []byte(","))
-			if !isHTTPEventStream(entry) {
-				continue
-			}
-			_, params, err := mime.ParseMediaType(string(entry))
-			if err != nil {
-				continue
-			}
-			if q, ok := params["q"]; ok {
-				v, err := strconv.ParseFloat(q, 64)
-				if err != nil || !(v > 0 && v <= 1) {
-					continue
-				}
-			}
-			return true
-		}
-	}
-	return false
+func prepareHTTPEventStream(c *fiber.Ctx, body *streamBody) {
+	body.clientConn = c.Context().Conn()
+	body.peerWatch = watchSSEPeer(body.clientConn, body.sc.conn)
+	c.Response().ImmediateHeaderFlush = true
+	c.Set("X-Accel-Buffering", "no")
+}
+
+func httpEventStreamVersionError() error {
+	return withHTTPStatus(sferrors.New(sferrors.CodeInvalidArgument, "SSE proxy requires HTTP/1.1"), fiber.StatusHTTPVersionNotSupported)
 }
 
 // uploadError maps a failed request whose body was streamed: an upload over

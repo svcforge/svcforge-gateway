@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -360,7 +361,7 @@ func TestHTTPRouteResumesPipeliningAfterStallBypass(t *testing.T) {
 	if status := <-getStatuses(t, gw, "/r/fast", 1); status != http.StatusOK {
 		t.Fatalf("fast status during stall = %d", status)
 	}
-	if _, _, err := pipeline.pick(); !errors.Is(err, errPipelineSaturated) {
+	if _, _, err := pipeline.pick(time.Time{}); !errors.Is(err, errPipelineSaturated) {
 		t.Fatalf("pick during bypass = %v, want errPipelineSaturated", err)
 	}
 
@@ -369,7 +370,7 @@ func TestHTTPRouteResumesPipeliningAfterStallBypass(t *testing.T) {
 		t.Fatalf("slow status = %d", status)
 	}
 	pipeline.bypassUntil.Store(0) // end the bypass; the ramp has its own test
-	if _, _, err := pipeline.pick(); err != nil {
+	if _, _, err := pipeline.pick(time.Time{}); err != nil {
 		t.Fatalf("pick after bypass = %v, want a pipelined connection", err)
 	}
 	if status := <-getStatuses(t, gw, "/r/fast", 1); status != http.StatusOK {
@@ -389,7 +390,7 @@ func stallAndRecover(t *testing.T, client *pipelineClient, server *httptest.Serv
 	}()
 	waitInflight(t, client, 1)
 	time.Sleep(client.stallAfter + 5*time.Millisecond)
-	if _, _, err := client.pick(); !errors.Is(err, errPipelineSaturated) {
+	if _, _, err := client.pick(time.Time{}); !errors.Is(err, errPipelineSaturated) {
 		t.Fatalf("pick on a stalled connection = %v, want errPipelineSaturated", err)
 	}
 	release <- struct{}{}
@@ -541,5 +542,86 @@ func TestPipelineClientReusesBodyBuffersAcrossGC(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if perRequest := (after.TotalAlloc - before.TotalAlloc) / rounds; perRequest > 16<<10 {
 		t.Fatalf("allocated %d bytes per 64 KiB response after GC, want body buffers reused", perRequest)
+	}
+}
+
+// Only a finite reusable response may open a pipeline slot before its body
+// finishes. Use a raw loopback fixture to observe request bytes on one socket.
+func TestPipelineWaitsForFramingBeforeSendingNextRequest(t *testing.T) {
+	clientNet, upstream := net.Pipe()
+	t.Cleanup(func() { _ = upstream.Close() })
+	client := newPipelineClient("unused")
+	client.headerGate, client.maxConns, client.stallAfter = true, 1, time.Hour
+	client.dialFunc = func(time.Time) (net.Conn, error) { return clientNet, nil }
+	t.Cleanup(client.Close)
+	t.Cleanup(func() { _ = clientNet.Close() })
+	_ = upstream.SetDeadline(time.Now().Add(3 * time.Second))
+	arrived := make(chan struct{})
+	sendHeader := make(chan struct{})
+	serve := make(chan error, 1)
+	go func() {
+		read := bufio.NewReader(upstream)
+		if _, err := http.ReadRequest(read); err != nil {
+			serve <- err
+			return
+		}
+		close(arrived)
+		select {
+		case <-sendHeader:
+		case <-t.Context().Done():
+			serve <- t.Context().Err()
+			return
+		}
+		if _, err := io.WriteString(upstream, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"); err != nil {
+			serve <- err
+			return
+		}
+		// Read the next request before giving the first one its body.
+		if _, err := http.ReadRequest(read); err != nil {
+			serve <- err
+			return
+		}
+		_, err := io.WriteString(upstream, "one!HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntwo!")
+		serve <- err
+	}()
+	do := func(path string) (string, error) {
+		req := fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(req)
+		req.SetRequestURI("http://upstream.test" + path)
+		resp := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(resp)
+		err := client.Do(req, resp, 2*time.Second)
+		return string(resp.Body()), err
+	}
+	type outcome struct {
+		body string
+		err  error
+	}
+	first := make(chan outcome, 1)
+	go func() {
+		body, err := do("/first")
+		first <- outcome{body, err}
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(time.Second):
+		t.Fatal("upstream did not receive first request")
+	}
+	if _, err := do("/too-early"); !errors.Is(err, errPipelineSaturated) {
+		t.Fatalf("request before first response headers: got %v, want saturated", err)
+	}
+	close(sendHeader)
+	waitFor(t, "gate reopening after finite response header", func() bool {
+		peers := *client.conns.Load()
+		return len(peers) == 1 && !peers[0].headerPending.Load()
+	})
+	if got, err := do("/second"); err != nil || got != "two!" {
+		t.Fatalf("second response=%q err=%v", got, err)
+	}
+	if got := <-first; got.err != nil || got.body != "one!" {
+		t.Fatalf("first response=%q err=%v", got.body, got.err)
+	}
+	if err := <-serve; err != nil {
+		t.Fatal(err)
 	}
 }

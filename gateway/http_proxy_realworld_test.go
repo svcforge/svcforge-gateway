@@ -183,13 +183,13 @@ func TestHTTPProxyRealWorld(t *testing.T) {
 // The client must see each event without waiting for the route timeout.
 func TestHTTPProxyRealWorldSSEFirstEvent(t *testing.T) {
 	cases := []struct {
-		name, method, accept, mode string
-		warm, fixed                bool
+		name, method, accept string
+		warm, fixed          bool
 	}{
-		{name: "accept/cold", method: "GET", accept: "application/json, text/event-stream; q=0.8"},
-		{name: "accept/warm", method: "GET", accept: "text/event-stream", warm: true},
-		{name: "configured/post-without-accept", method: "POST", mode: "sse"},
-		{name: "configured/fixed-length", method: "GET", mode: "sse", fixed: true},
+		{name: "default/cold", method: "GET"},
+		{name: "default/warm", method: "GET", warm: true},
+		{name: "default/post-disagrees-with-accept", method: "POST", accept: "application/json"},
+		{name: "default/fixed-length", method: "GET", fixed: true},
 	}
 	const first, second = "data: first\n\n", "event: done\ndata: second\n\n"
 	for _, tc := range cases {
@@ -230,7 +230,7 @@ func TestHTTPProxyRealWorldSSEFirstEvent(t *testing.T) {
 			})
 			gw := newTestHTTPGateway(t, config.GatewayRouteConfig{
 				Method: "*", Path: "/files/*", Target: upstream.URL,
-				Timeout: 400 * time.Millisecond, Stream: tc.mode,
+				Timeout: 400 * time.Millisecond,
 			})
 			t.Cleanup(gw.httpProxy.close)
 			base := serveGateway(t, gw)
@@ -304,5 +304,104 @@ func TestHTTPProxyRealWorldSSEFirstEvent(t *testing.T) {
 				t.Fatalf("upstream received %d SSE requests, want one", got)
 			}
 		})
+	}
+}
+
+// A mixed POST endpoint must not choose its downstream framing from Accept.
+func TestHTTPProxyDefaultUsesUpstreamContentType(t *testing.T) {
+	const path = "/v1/chat/completions"
+	const event = "data: first\n\n"
+	const tail = "data: [DONE]\n\n"
+	const jsonReply = "{\"ok\":true}"
+	next := make(chan struct{})
+	var requests atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if r.Method != http.MethodPost || r.URL.Path != path || err != nil {
+			t.Errorf("unexpected upstream request: %s %s: %v", r.Method, r.URL.Path, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch string(body) {
+		case "{\"stream\":true}":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			_, _ = io.WriteString(w, event)
+			w.(http.Flusher).Flush()
+			select {
+			case <-next:
+				_, _ = io.WriteString(w, tail)
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+				panic(http.ErrAbortHandler)
+			}
+		case "{\"stream\":false}":
+			w.Header().Set("Content-Type", "application/json")
+			// Force upstream chunked framing. Chunked JSON is not SSE.
+			_, _ = io.WriteString(w, jsonReply[:5])
+			w.(http.Flusher).Flush()
+			_, _ = io.WriteString(w, jsonReply[5:])
+		default:
+			t.Errorf("unexpected upstream body: %q", body)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(up.Close)
+	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{
+		Method: http.MethodPost, Path: path, Target: up.URL, Timeout: 600 * time.Millisecond,
+	})
+	pipeline := gw.httpProxy.pipelines[0]
+	pipeline.maxConns = 1 // the live SSE occupies the only pipeline slot
+	t.Cleanup(gw.httpProxy.close)
+	base := serveGateway(t, gw)
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 2 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	send := func(accept, requestBody string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+path, strings.NewReader(requestBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", accept)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	sse := send("application/json", "{\"stream\":true}")
+	if sse.StatusCode != 200 || sse.Header.Get("X-Accel-Buffering") != "no" ||
+		sse.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" {
+		t.Fatalf("SSE: status=%d headers=%v", sse.StatusCode, sse.Header)
+	}
+	first := make([]byte, len(event))
+	if _, err := io.ReadFull(sse.Body, first); err != nil || string(first) != event {
+		t.Fatalf("first SSE event=%q err=%v", first, err)
+	}
+
+	conns := *pipeline.conns.Load()
+	if len(conns) != 1 || !conns[0].headerPending.Load() || conns[0].inflight.Load() != 1 {
+		t.Fatal("the SSE connection did not retain its exclusive pipeline slot")
+	}
+
+	// Send conflicting Accept while the first request still has a live SSE
+	// response. It must complete independently as ordinary JSON.
+	js := send("text/event-stream", "{\"stream\":false}")
+	data, err := io.ReadAll(js.Body)
+	if err != nil || string(data) != jsonReply || js.StatusCode != 200 ||
+		js.Header.Get("Content-Type") != "application/json" || js.Header.Get("X-Accel-Buffering") != "" ||
+		js.ContentLength != int64(len(jsonReply)) {
+		t.Fatalf("JSON: status=%d headers=%v length=%d body=%q err=%v", js.StatusCode, js.Header, js.ContentLength, data, err)
+	}
+	close(next)
+	last, err := io.ReadAll(sse.Body)
+	if err != nil || string(last) != tail {
+		t.Fatalf("end of SSE=%q err=%v", last, err)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("upstream received %d requests, want 2", got)
 	}
 }

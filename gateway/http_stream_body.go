@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"net"
@@ -18,11 +19,14 @@ import (
 // upstream connection forever. Close returns the connection to the pool
 // when the body was read to its end, and closes it otherwise.
 type streamBody struct {
-	client *streamClient
-	sc     *streamConn
+	client      *streamClient
+	sc          *streamConn
+	pipe        *pipeConn // an SSE stream still occupying its pipeline slot
+	idleTimeout time.Duration
 	// clientConn is the client connection the body is written to; nil
 	// until the body is handed to the client.
 	clientConn net.Conn
+	peerWatch  *ssePeerWatch
 	// readUntil, when set, bounds upstream reads instead of the idle
 	// timeout from now, if earlier.
 	readUntil time.Time
@@ -39,10 +43,20 @@ type streamBody struct {
 
 func newStreamBody(client *streamClient, sc *streamConn, length int, connClose bool) *streamBody {
 	b := &streamBody{client: client, sc: sc, remaining: length, keepAlive: !connClose && length != -2}
+	if client != nil {
+		b.idleTimeout = client.idleTimeout
+	}
 	if length == -1 {
 		b.chunked = httputil.NewChunkedReader(sc.br)
 	}
 	return b
+}
+
+func newPipelineStreamBody(pc *pipeConn, br *bufio.Reader, length int) *streamBody {
+	body := newStreamBody(nil, &streamConn{conn: pc.conn, br: br}, length, true)
+	body.pipe = pc
+	body.idleTimeout = streamIdleTimeout
+	return body
 }
 
 var errUpstreamBodyCut = errors.New("http upstream body ended early")
@@ -60,14 +74,14 @@ func (b *streamBody) Read(p []byte) (int, error) {
 		p = p[:b.remaining]
 	}
 	now := time.Now()
-	readDeadline := now.Add(b.client.idleTimeout)
+	readDeadline := now.Add(b.idleTimeout)
 	if !b.readUntil.IsZero() && b.readUntil.Before(readDeadline) {
 		readDeadline = b.readUntil
 	}
 	_ = b.sc.conn.SetReadDeadline(readDeadline)
 	if b.clientConn != nil {
 		// fasthttp writes what Read returned before reading again.
-		_ = b.clientConn.SetWriteDeadline(now.Add(b.client.idleTimeout))
+		_ = b.clientConn.SetWriteDeadline(now.Add(b.idleTimeout))
 	}
 	var n int
 	var err error
@@ -127,6 +141,7 @@ var streamCopyBufs = sync.Pool{New: func() any {
 func (b *streamBody) WriteTo(w io.Writer) (int64, error) {
 	buf := streamCopyBufs.Get().(*[]byte)
 	defer streamCopyBufs.Put(buf)
+	bw, _ := w.(*bufio.Writer)
 	var total int64
 	for {
 		n, err := b.Read(*buf)
@@ -135,6 +150,14 @@ func (b *streamBody) WriteTo(w io.Writer) (int64, error) {
 			total += int64(written)
 			if werr != nil {
 				return total, werr
+			}
+			// fasthttp flushes chunked responses itself. For a fixed-length
+			// stream it uses WriteTo with a buffered writer; send any pending
+			// bytes before the next upstream read can block.
+			if bw != nil && bw.Buffered() > 0 {
+				if err := bw.Flush(); err != nil {
+					return total, err
+				}
 			}
 		}
 		if err == io.EOF {
@@ -194,10 +217,15 @@ func (b *streamBody) Close() error {
 		return nil
 	}
 	b.closed = true
+	peerPresent := b.peerWatch.stoppedCleanly()
 	if b.clientConn != nil {
 		// Later responses on the client connection set their own.
 		_ = b.clientConn.SetWriteDeadline(time.Time{})
 	}
-	b.client.release(b.sc, b.done && b.keepAlive)
+	if b.pipe != nil {
+		b.pipe.fail(errPipelineClosed)
+		return nil
+	}
+	b.client.release(b.sc, b.done && b.keepAlive && peerPresent)
 	return nil
 }

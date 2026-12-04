@@ -33,6 +33,7 @@ type pipelineClient struct {
 	addr        string
 	maxConns    int
 	maxInflight int32
+	headerGate  bool // admit at most one request whose response framing is unknown
 	dialTimeout time.Duration
 	// serverName is the TLS server name for https:// upstreams; empty for
 	// plain http://.
@@ -60,12 +61,13 @@ type pipelineClient struct {
 
 	// dialFunc replaces dial in tests. After a failed dial, requests that
 	// need a new connection fail with that error for dialBackoff.
-	dialFunc    func() (net.Conn, error)
+	dialFunc    upstreamDialFunc
+	dialGate    upstreamDialGate
 	dialBackoff time.Duration
 	dialFailure atomic.Pointer[dialFailure]
 
 	mu        sync.Mutex // serializes dials and conn list updates
-	tlsConfig *tls.Config
+	tlsConfig atomic.Pointer[tls.Config]
 	conns     atomic.Pointer[[]*pipeConn]
 	closed    bool
 }
@@ -155,9 +157,7 @@ func (c *pipelineClient) setTLSConfig(cfg *tls.Config) {
 		next.ServerName = c.serverName
 	}
 	next.NextProtos = []string{"http/1.1"}
-	c.mu.Lock()
-	c.tlsConfig = next
-	c.mu.Unlock()
+	c.tlsConfig.Store(next)
 }
 
 // Do sends req and fills resp. A zero timeout waits indefinitely. A request
@@ -171,7 +171,7 @@ func (c *pipelineClient) Do(req *fasthttp.Request, resp *fasthttp.Response, time
 		deadline = time.Now().Add(timeout)
 	}
 	for attempt := 0; ; attempt++ {
-		pc, limit, err := c.pick()
+		pc, limit, err := c.pick(deadline)
 		if err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func (c *pipelineClient) Do(req *fasthttp.Request, resp *fasthttp.Response, time
 // errPipelineSaturated, sending the request to the keep-alive pool, while
 // the route is in bypass or every connection is at the limit, and starts a
 // bypass when a connection is stalled on a slow response.
-func (c *pipelineClient) pick() (*pipeConn, int32, error) {
+func (c *pipelineClient) pick(deadline time.Time) (*pipeConn, int32, error) {
 	now := monoNow()
 	until := c.bypassUntil.Load()
 	if now < until {
@@ -206,6 +206,9 @@ func (c *pipelineClient) pick() (*pipeConn, int32, error) {
 	}
 	limit := c.inflightLimit(now, until)
 	n := len(conns)
+	if best == nil && n >= c.maxConns {
+		return nil, 0, errPipelineSaturated
+	}
 	if best != nil && (best.inflight.Load() == 0 || n >= c.maxConns) {
 		if best.inflight.Load() >= limit {
 			return nil, 0, errPipelineSaturated
@@ -219,12 +222,24 @@ func (c *pipelineClient) pick() (*pipeConn, int32, error) {
 		return orDialError(best, limit, err)
 	}
 
-	c.mu.Lock()
+	// A route should not wait behind another pipeline dial (which may
+	// itself be queued for the origin). The pool can reuse idle sockets
+	// or wait for a dial slot against this request's own deadline.
+	if c.dialGate != nil {
+		if !c.mu.TryLock() {
+			return nil, 0, errPipelineSaturated
+		}
+	} else {
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, 0, errPipelineClosed
 	}
 	best, n = leastLoaded(*c.conns.Load())
+	if best == nil && n >= c.maxConns {
+		return nil, 0, errPipelineSaturated
+	}
 	if best != nil && (best.inflight.Load() == 0 || n >= c.maxConns) {
 		if best.inflight.Load() >= limit {
 			return nil, 0, errPipelineSaturated
@@ -234,7 +249,7 @@ func (c *pipelineClient) pick() (*pipeConn, int32, error) {
 	if err := c.dialBackingOff(monoNow()); err != nil {
 		return orDialError(best, limit, err)
 	}
-	conn, err := c.dialConn()
+	conn, err := c.dialConn(deadline)
 	if err != nil {
 		return orDialError(best, limit, err)
 	}
@@ -271,6 +286,9 @@ func (c *pipelineClient) scan(conns []*pipeConn, now int64) (best *pipeConn, sta
 		if since := pc.waitingSince.Load(); since != 0 && now-since > int64(c.stallAfter) {
 			return nil, true
 		}
+		if pc.headerPending.Load() {
+			continue
+		}
 		if load := pc.inflight.Load(); best == nil || load < bestLoad {
 			best, bestLoad = pc, load
 		}
@@ -282,6 +300,9 @@ func leastLoaded(conns []*pipeConn) (*pipeConn, int) {
 	var best *pipeConn
 	var bestLoad int32
 	for _, pc := range conns {
+		if pc.headerPending.Load() {
+			continue
+		}
 		load := pc.inflight.Load()
 		if best == nil || load < bestLoad {
 			best, bestLoad = pc, load
@@ -316,9 +337,10 @@ func (c *pipelineClient) Close() {
 }
 
 type pipeConn struct {
-	client   *pipelineClient
-	conn     net.Conn
-	inflight atomic.Int32
+	client        *pipelineClient
+	conn          net.Conn
+	inflight      atomic.Int32
+	headerPending atomic.Bool // closed to new requests until framing is known; stays closed during SSE
 	// waitingSince is when the reader started waiting on the network for the
 	// response it is reading (monoNow), or 0 while it is not waiting.
 	waitingSince atomic.Int64
@@ -367,7 +389,12 @@ func (pc *pipeConn) roundTrip(req *fasthttp.Request, resp *fasthttp.Response, de
 	err := call.err
 	if err == nil {
 		call.resp.Header.CopyTo(&resp.Header)
-		copyBody(resp, call.resp.Body())
+		if call.stream != nil {
+			resp.SetBodyStream(call.stream, -1)
+			call.stream = nil // the downstream response now owns the connection
+		} else {
+			copyBody(resp, call.resp.Body())
+		}
 	}
 	pc.client.releaseCall(call)
 	return err
@@ -383,7 +410,7 @@ func (pc *pipeConn) send(req *fasthttp.Request, call *pipeCall, limit int32) err
 		pc.mu.Unlock()
 		return &pipelineRetryError{cause: err, unsent: true}
 	}
-	if pc.inflight.Load() >= limit {
+	if pc.inflight.Load() >= limit || pc.headerPending.Load() {
 		pc.mu.Unlock()
 		return errPipelineSaturated
 	}
@@ -395,6 +422,9 @@ func (pc *pipeConn) send(req *fasthttp.Request, call *pipeCall, limit int32) err
 		return err
 	}
 	_ = pc.bw.Flush() // appendWriter never fails
+	if pc.client.headerGate {
+		pc.headerPending.Store(true)
+	}
 	pc.inflight.Add(1)
 	pc.calls <- call // capacity exceeds maxInflight, never blocks
 	if pc.flushing {
@@ -470,7 +500,29 @@ func (pc *pipeConn) readLoop() {
 		if timed {
 			pc.waitingSince.Store(monoNow())
 		}
-		readErr := readResponse(&call.resp, br)
+		// Keep the buffered reader when handing off an event stream: its
+		// first event may already be buffered with the response headers.
+		readErr := readResponseHeader(&call.resp, br)
+		openEarly := false
+		if readErr == nil {
+			h := &call.resp.Header
+			hasBody := !call.resp.SkipBody && bodyAllowedForStatus(h.StatusCode())
+			length := h.ContentLength()
+			if pc.client.headerGate && hasBody && length != 0 && isHTTPEventStream(h.ContentType()) {
+				pc.waitingSince.Store(0)
+				// No later request can be queued: this header never opened
+				// the gate. Transfer sole read ownership and keep the slot
+				// counted until the downstream response releases it.
+				call.stream = newPipelineStreamBody(pc, br, length)
+				call.complete(nil)
+				return
+			}
+			openEarly = pc.client.headerGate && !h.ConnectionClose() && (!hasBody || length >= 0)
+			if openEarly {
+				pc.headerPending.Store(false)
+			}
+			readErr = readResponseBody(&call.resp, br)
+		}
 		if timed {
 			pc.waitingSince.Store(0)
 		}
@@ -484,6 +536,11 @@ func (pc *pipeConn) readLoop() {
 			break
 		}
 		closeAfter := call.resp.ConnectionClose()
+		// Unknown-length ordinary bodies keep their gate until EOF.
+		// Do not reopen an early gate: it may now belong to the next call.
+		if pc.client.headerGate && !openEarly && !closeAfter {
+			pc.headerPending.Store(false)
+		}
 		call.complete(nil)
 		if closeAfter {
 			err = errors.New("upstream closed pipelined connection")

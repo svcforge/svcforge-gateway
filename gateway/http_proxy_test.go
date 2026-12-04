@@ -154,7 +154,6 @@ func TestHTTPRouteRejectsInvalidTargetAndGRPCOptions(t *testing.T) {
 		{Path: "/api", Target: "http://localhost:9000?token=secret"},
 		{Path: "/api", Target: "h2c://localhost:9000"},
 		{Path: "/api", Target: "http+pipeline://localhost:9000"},
-		{Path: "/api", Target: "http://localhost:9000", Stream: "websocket"},
 		{Path: "/api", Target: "http://localhost:9000", RPC: "/svc.Service/Call"},
 	} {
 		cfg := config.Default()
@@ -322,7 +321,7 @@ func TestHTTPRouteQueuesWhenUpstreamPoolIsFull(t *testing.T) {
 	}()
 	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/items", Target: target})
 	limitPipeline(gw, 0)
-	gw.httpProxy.client.MaxConnsPerHost = 2
+	gw.httpProxy.fallbacks[target].maxConns = 2
 
 	const requests = 6
 	statuses := getStatuses(t, gw, "/items", requests)
@@ -360,7 +359,7 @@ func TestHTTPRouteTimeoutBoundsWaitForPooledConnection(t *testing.T) {
 	t.Cleanup(func() { _ = gw.Stop(context.Background()) })
 	limitPipeline(gw, 0)
 	limitPipeline(gw, 1)
-	gw.httpProxy.client.MaxConnsPerHost = 1
+	gw.httpProxy.fallbacks[target].maxConns = 1
 
 	getStatuses(t, gw, "/slow", 2)
 	waitArrived(t, arrived, 2)
@@ -505,7 +504,7 @@ func TestHTTPRoutePoolOpensUpTo1024ConnectionsPerHost(t *testing.T) {
 	})
 	gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/items", Target: upstream.URL})
 	limitPipeline(gw, 0)
-	gw.httpProxy.client.Dial = func(string) (net.Conn, error) { return pooled.Dial() }
+	gw.httpProxy.fallbacks[upstream.URL].dial = func(time.Time) (net.Conn, error) { return pooled.Dial() }
 
 	const maxPooled = 1024
 	const requests = maxPooled + 1 + 50 // one pipelined, 50 waiting for a connection

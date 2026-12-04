@@ -29,7 +29,7 @@ import (
 // headers. While a body transfers, each read from the upstream must make
 // progress within idleTimeout.
 type streamClient struct {
-	dial func() (net.Conn, error)
+	dial upstreamDialFunc
 	// largeFor is how long a large response keeps the route in streaming
 	// mode.
 	largeFor    time.Duration
@@ -71,7 +71,7 @@ const (
 	streamBufferSize = 16 << 10
 )
 
-func newStreamClient(dial func() (net.Conn, error)) *streamClient {
+func newStreamClient(dial upstreamDialFunc) *streamClient {
 	return &streamClient{
 		dial:        dial,
 		largeFor:    streamLargeFor,
@@ -118,6 +118,9 @@ func (s *streamClient) Do(req *fasthttp.Request, resp *fasthttp.Response, timeou
 	for attempt := 0; ; attempt++ {
 		sc, err := s.acquire(deadline, attempt > 0)
 		if err != nil {
+			if isTimeout(err) {
+				err = fasthttp.ErrTimeout
+			}
 			return streamResult{}, err
 		}
 		result, err := s.roundTrip(sc, req, resp, timeout, deadline)

@@ -22,7 +22,7 @@ func registerStreamProxies() {
 
 func streamRoutes(target string) []config.GatewayRouteConfig {
 	return []config.GatewayRouteConfig{
-		{Name: "ws-echo", Path: "/ws/echo", Target: target, RPC: streamsvc.EchoRPC, Stream: "bidi"},
-		{Name: "sse-feed", Path: "/sse/feed", Target: target, RPC: streamsvc.FeedRPC, Stream: "sse"},
+		{Name: "ws-echo", Path: "/ws/echo", Target: target, RPC: streamsvc.EchoRPC},
+		{Name: "sse-feed", Path: "/sse/feed", Target: target, RPC: streamsvc.FeedRPC},
 	}
 }

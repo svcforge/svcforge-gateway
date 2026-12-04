@@ -20,9 +20,9 @@ import (
 )
 
 type proxyRoute struct {
-	cfg        config.GatewayRouteConfig
-	fullRPC    string
-	rpcService string
+	cfg         config.GatewayRouteConfig
+	fullRPC     string
+	rpcService  string
 	invoker     ProxyInvoker
 	streamCodec *streamCodec
 	retry       *retryPolicy
@@ -171,21 +171,33 @@ func newProxyRoute(cfg config.GatewayRouteConfig) (*proxyRoute, error) {
 	if strings.TrimSpace(cfg.Service) == "" && strings.TrimSpace(cfg.Target) == "" {
 		return nil, fmt.Errorf("gateway route %s must set service or target", routeLabel(cfg))
 	}
+	codec, hasStream := lookupStreamProxy(fullRPC)
+	invoker, hasUnary := lookupProxyInvoker(fullRPC)
+	if hasStream && hasUnary {
+		return nil, sferrors.New(sferrors.CodeFailedPrecondition, "grpc proxy is registered as both unary and stream").
+			WithDetails("rpc", fullRPC)
+	}
+	if !hasStream && !hasUnary {
+		return nil, sferrors.New(sferrors.CodeFailedPrecondition, "grpc proxy invoker is not registered").
+			WithDetails("rpc", fullRPC)
+	}
 	if strings.TrimSpace(cfg.Method) == "" {
-		if strings.TrimSpace(cfg.Stream) != "" {
+		if codec != nil {
 			cfg.Method = fiber.MethodGet
 		} else {
 			cfg.Method = fiber.MethodPost
 		}
 	}
 	return &proxyRoute{
-		cfg:        cfg,
-		fullRPC:    fullRPC,
-		rpcService: service,
-		retry:      buildRetryPolicy(cfg.Retry),
-		breaker:    newCircuitBreaker(cfg.CircuitBreaker),
-		balancer:   buildBalancer(cfg.LoadBalance),
-		claims:     buildClaimForwarder(cfg.ForwardClaims),
+		cfg:         cfg,
+		fullRPC:     fullRPC,
+		rpcService:  service,
+		invoker:     invoker,
+		streamCodec: codec,
+		retry:       buildRetryPolicy(cfg.Retry),
+		breaker:     newCircuitBreaker(cfg.CircuitBreaker),
+		balancer:    buildBalancer(cfg.LoadBalance),
+		claims:      buildClaimForwarder(cfg.ForwardClaims),
 	}, nil
 }
 

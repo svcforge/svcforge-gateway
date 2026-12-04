@@ -34,12 +34,12 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 		s.idle = slices.Delete(s.idle, 0, 1)
 		s.mu.Unlock()
 		_ = sc.conn.Close()
-		return s.dialSlot()
+		return s.dialSlot(deadline)
 	}
 	if s.open < s.maxConns {
 		s.open++
 		s.mu.Unlock()
-		return s.dialSlot()
+		return s.dialSlot(deadline)
 	}
 	wait := make(chan *streamConn, 1)
 	s.waiters = append(s.waiters, wait)
@@ -55,7 +55,7 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 	defer timer.Stop()
 	select {
 	case sc := <-wait:
-		return s.handedOver(sc, fresh)
+		return s.handedOver(sc, fresh, deadline)
 	case <-timer.C:
 	case <-s.done:
 		timeoutErr = errStreamClientClosed
@@ -78,20 +78,20 @@ func (s *streamClient) acquire(deadline time.Time, fresh bool) (*streamConn, err
 
 // handedOver takes what release handed a waiter: a connection to reuse, or
 // nil for the slot of a closed one.
-func (s *streamClient) handedOver(sc *streamConn, fresh bool) (*streamConn, error) {
+func (s *streamClient) handedOver(sc *streamConn, fresh bool, deadline time.Time) (*streamConn, error) {
 	if sc == nil {
-		return s.dialSlot()
+		return s.dialSlot(deadline)
 	}
 	if fresh {
 		_ = sc.conn.Close()
-		return s.dialSlot()
+		return s.dialSlot(deadline)
 	}
 	return sc, nil
 }
 
 // dialSlot dials a connection for a slot the caller already counted in open.
-func (s *streamClient) dialSlot() (*streamConn, error) {
-	conn, err := s.dial()
+func (s *streamClient) dialSlot(deadline time.Time) (*streamConn, error) {
+	conn, err := s.dial(deadline)
 	if err != nil {
 		s.freeSlot()
 		return nil, err

@@ -134,29 +134,6 @@ func (g *Gateway) mountConfiguredRoutes(ctx context.Context, cfg *config.Config,
 			return err
 		}
 		g.registerPluginSkip(route.cfg)
-		isStream := strings.TrimSpace(routeCfg.Stream) != ""
-		if isStream {
-			codec, ok := lookupStreamProxy(route.fullRPC)
-			if !ok {
-				return sferrors.New(sferrors.CodeFailedPrecondition, "grpc stream proxy is not registered").
-					WithDetails("rpc", route.fullRPC)
-			}
-			kind := strings.ToLower(strings.TrimSpace(routeCfg.Stream))
-			if kind != codec.kind {
-				return sferrors.New(sferrors.CodeFailedPrecondition, "gateway stream kind mismatch").
-					WithDetails("rpc", route.fullRPC).
-					WithDetails("configured", kind).
-					WithDetails("registered", codec.kind)
-			}
-			route.streamCodec = codec
-		} else {
-			invoker, ok := lookupProxyInvoker(route.fullRPC)
-			if !ok {
-				return sferrors.New(sferrors.CodeFailedPrecondition, "grpc proxy invoker is not registered").
-					WithDetails("rpc", route.fullRPC)
-			}
-			route.invoker = invoker
-		}
 		g.configuredRoutes = append(g.configuredRoutes, route)
 		if strings.TrimSpace(route.cfg.Target) != "" {
 			poolSize := route.cfg.PoolSize
@@ -176,7 +153,7 @@ func (g *Gateway) mountConfiguredRoutes(ctx context.Context, cfg *config.Config,
 		if err != nil {
 			return err
 		}
-		if isStream {
+		if route.streamCodec != nil {
 			switch route.streamCodec.kind {
 			case streamKindSSE:
 				g.mountSSERoute(route, routeHandlers, proxy)

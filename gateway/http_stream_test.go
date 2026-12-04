@@ -79,17 +79,31 @@ func warmStreaming(t *testing.T, base string) {
 }
 
 func TestHTTPRouteStreamsLargeResponses(t *testing.T) {
-	for _, chunked := range []bool{false, true} {
-		t.Run("chunked="+strconv.FormatBool(chunked), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		chunked   bool
+		firstSize int
+	}{
+		{"chunked=false", false, streamTestHalf},
+		{"chunked=true", true, streamTestHalf},
+		// Smaller than the downstream write buffer: without a flush it
+		// cannot reach the client while the upstream waits on the gate.
+		{"fixed-small-first-write", false, 37},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			gate := make(chan struct{})
 			upstream := largeUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
-				writeHalf(w, chunked)
+				if !tc.chunked {
+					w.Header().Set("Content-Length", strconv.Itoa(2*streamTestHalf))
+				}
+				_, _ = w.Write(bytes.Repeat([]byte("a"), tc.firstSize))
+				w.(http.Flusher).Flush()
 				select {
 				case <-gate:
 				case <-time.After(5 * time.Second):
 					panic(http.ErrAbortHandler)
 				}
-				_, _ = w.Write(bytes.Repeat([]byte("b"), streamTestHalf))
+				_, _ = w.Write(bytes.Repeat([]byte("b"), 2*streamTestHalf-tc.firstSize))
 			})
 			gw := newTestHTTPGateway(t, config.GatewayRouteConfig{Path: "/files/*", Target: upstream.URL})
 			base := serveGateway(t, gw)
@@ -104,19 +118,22 @@ func TestHTTPRouteStreamsLargeResponses(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()
-			first := make([]byte, streamTestHalf)
-			if _, err := io.ReadFull(resp.Body, first); err != nil {
-				t.Fatalf("first half: %v", err)
+			first := make([]byte, tc.firstSize)
+			if n, err := io.ReadFull(resp.Body, first); err != nil {
+				t.Fatalf("first segment: got %d of %d bytes: %v", n, len(first), err)
+			}
+			if !bytes.Equal(first, bytes.Repeat([]byte("a"), tc.firstSize)) {
+				t.Fatal("first segment was corrupted")
 			}
 			if elapsed := time.Since(start); elapsed > 2*time.Second {
-				t.Fatalf("first half arrived after %v: the gateway buffered the body", elapsed)
+				t.Fatalf("first segment arrived after %v: the gateway buffered the body", elapsed)
 			}
 			close(gate)
 			rest, err := io.ReadAll(resp.Body)
-			if err != nil || len(rest) != streamTestHalf || rest[0] != 'b' {
-				t.Fatalf("second half = %d bytes, %v", len(rest), err)
+			if err != nil || !bytes.Equal(rest, bytes.Repeat([]byte("b"), 2*streamTestHalf-tc.firstSize)) {
+				t.Fatalf("remaining body = %d bytes, %v", len(rest), err)
 			}
-			if want := int64(-1); chunked && resp.ContentLength != want || !chunked && resp.ContentLength != 2*streamTestHalf {
+			if want := int64(-1); tc.chunked && resp.ContentLength != want || !tc.chunked && resp.ContentLength != 2*streamTestHalf {
 				t.Fatalf("Content-Length = %d", resp.ContentLength)
 			}
 		})
